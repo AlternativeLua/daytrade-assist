@@ -31,10 +31,22 @@ pub enum Input {
     Settings(SettingsChange),
     /// The Pocket Option account balance the bridge saw, for the demo or the real account.
     Balance { demo: bool, balance: f64 },
+    /// What became of an order sent to Pocket Option.
+    OrderResult { request_id: String, result: OrderResult },
     /// Save training and flush logs, then reply; sent before the app quits.
     Flush(Sender<()>),
     /// A finite source (file, stdin, instant sim) has finished.
     SourceDone,
+}
+
+/// What became of an order sent to Pocket Option, as the bridge reports it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OrderResult {
+    /// Never placed: refused by Pocket Option or the bridge, or not picked up in
+    /// time. `too_big` when Pocket Option refused the amount as over its maximum.
+    Failed { too_big: bool },
+    /// Settled, with the profit Pocket Option paid (negative for a loss).
+    Closed { profit: f64 },
 }
 
 /// Settings changed from the UI; `None` leaves a setting as it is.
@@ -59,6 +71,8 @@ pub struct SettingsChange {
     pub balance: Option<f64>,
     /// Follow the Pocket Option account's balance instead of a paper one.
     pub sync: Option<bool>,
+    /// Start the paper account's P&L over.
+    pub reset_pnl: bool,
     /// Pairs auto mode may trade; empty means every pair.
     pub auto_list: Option<Vec<String>>,
 }

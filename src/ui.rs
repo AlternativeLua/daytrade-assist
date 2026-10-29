@@ -13,7 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::candle::Candle;
-use crate::feed::{AssetCache, Input, Registry, SettingsChange, Tick, TradeMode, now_ms, parse_line};
+use crate::feed::{AssetCache, Input, OrderResult, Registry, SettingsChange, Tick, TradeMode, now_ms, parse_line};
 use crate::latency::Histogram;
 use crate::paper::{Outcome, Settlement, Trade};
 use crate::power::Awake;
@@ -125,6 +125,8 @@ pub enum Event {
         file: Option<String>,
     },
     Status(Status),
+    /// The paper account started over at this balance.
+    AccountReset { balance: f64 },
     OrderSent(OrderSent),
 }
 
@@ -137,6 +139,8 @@ pub struct OrderSent {
     pub call: bool,
     pub amount: f64,
     pub expiry_secs: i64,
+    /// The payout the paper trade was priced at, to compare with what Pocket Option pays.
+    pub payout: f64,
     pub time_ms: i64,
 }
 
@@ -153,12 +157,15 @@ impl OrderQueue {
         self.cv.notify_all();
     }
 
-    /// Waits up to `timeout` for orders, dropping any that went stale.
-    fn take(&self, timeout: Duration) -> Vec<String> {
+    /// Waits up to `timeout` for orders. Returns the fresh ones, and the
+    /// request ids of any that went stale and were dropped.
+    fn take(&self, timeout: Duration) -> (Vec<String>, Vec<String>) {
         let q = self.q.lock().unwrap();
         let (mut q, _) = self.cv.wait_timeout_while(q, timeout, |q| q.is_empty()).unwrap();
         let fresh = now_ms() - ORDER_TTL_MS;
-        q.drain(..).filter(|(t, _)| *t >= fresh).map(|(_, line)| line).collect()
+        let (ok, stale): (Vec<_>, Vec<_>) = q.drain(..).partition(|(t, _)| *t >= fresh);
+        let id = |line: String| line.split(',').nth(1).unwrap_or_default().to_owned();
+        (ok.into_iter().map(|(_, line)| line).collect(), stale.into_iter().map(|(_, line)| id(line)).collect())
     }
 }
 
@@ -218,6 +225,7 @@ struct PoOrder {
     call: bool,
     amount: f64,
     expiry_secs: i64,
+    payout: f64,
     status: &'static str,
     deal_id: String,
     open_price: Option<f64>,
@@ -230,7 +238,7 @@ impl PoOrder {
     fn json(&self) -> String {
         let opt = |x: Option<f64>| x.map_or("null".into(), num);
         format!(
-            r#"{{"account":"{}","requestId":"{}","time":{},"asset":"{}","side":"{}","amount":{},"expiry":{},"status":"{}","dealId":"{}","openPrice":{},"closePrice":{},"profit":{},"error":"{}"}}"#,
+            r#"{{"account":"{}","requestId":"{}","time":{},"asset":"{}","side":"{}","amount":{},"expiry":{},"payout":{},"status":"{}","dealId":"{}","openPrice":{},"closePrice":{},"profit":{},"error":"{}"}}"#,
             self.account.name(),
             escape(&self.request_id),
             self.time_ms,
@@ -238,6 +246,7 @@ impl PoOrder {
             if self.call { "CALL" } else { "PUT" },
             num(self.amount),
             self.expiry_secs,
+            num(self.payout),
             self.status,
             escape(&self.deal_id),
             opt(self.open_price),
@@ -370,6 +379,18 @@ impl Ui {
     }
 }
 
+/// The engine's view of a bridge row: `failed,requestId,error…` or
+/// `closed,requestId,dealId,profit,closePrice`. Other rows don't change what it does.
+fn order_result(row: &[String]) -> Option<Input> {
+    let request_id = row.get(1).filter(|id| !id.is_empty())?.clone();
+    let result = match row.first()?.as_str() {
+        "failed" => OrderResult::Failed { too_big: row[2.min(row.len())..].iter().any(|e| e.contains("IncorrectMaxAmount")) },
+        "closed" => OrderResult::Closed { profit: row.get(3)?.parse::<f64>().ok().filter(|p| p.is_finite())? },
+        _ => return None,
+    };
+    Some(Input::OrderResult { request_id, result })
+}
+
 fn serve(listener: TcpListener, shared: Arc<Shared>) {
     for stream in listener.incoming().flatten() {
         let shared = shared.clone();
@@ -483,6 +504,11 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                     .skip(1)
                     .map(|l| l.split(',').map(|f| f.trim().to_owned()).collect())
                     .collect();
+                for row in &rows {
+                    if let Some(input) = order_result(row) {
+                        let _ = shared.input.send(input);
+                    }
+                }
                 let _ = shared.hub.send(Msg::OrderResults(rows));
                 return respond(&mut stream, "200 OK", "text/plain", "ok");
             }
@@ -503,7 +529,17 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
             }
         }
         ("GET", "/bridge/orders") if from_extension => {
-            let orders = shared.orders.take(Duration::from_secs(20));
+            let (orders, stale) = shared.orders.take(Duration::from_secs(20));
+            if !stale.is_empty() {
+                let why = "the bridge didn't pick it up within 3 seconds".to_owned();
+                let rows = stale.into_iter().map(|id| vec!["failed".to_owned(), id, why.clone()]).collect::<Vec<_>>();
+                for row in &rows {
+                    if let Some(input) = order_result(row) {
+                        let _ = shared.input.send(input);
+                    }
+                }
+                let _ = shared.hub.send(Msg::OrderResults(rows));
+            }
             if orders.is_empty() {
                 stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
             } else {
@@ -534,6 +570,7 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                 auto: form.get("auto").map(|v| v == "1"),
                 balance: num("balance").filter(|b| *b >= 1.0 && *b <= 100_000_000.0),
                 sync: form.get("sync").map(|v| v == "1"),
+                reset_pnl: form.get("resetPnl").is_some_and(|v| v == "1"),
                 auto_list: form.get("autoList").map(|v| {
                     v.split(',').map(str::trim).filter(|a| !a.is_empty()).take(500).map(str::to_owned).collect()
                 }),
@@ -881,6 +918,14 @@ impl Hub {
                 }
                 Some(self.snapshot())
             }
+            Event::AccountReset { balance } => {
+                self.trades.clear();
+                self.balance = balance;
+                if let Some(log) = &mut self.log {
+                    log.write(now_ms(), &format!(r#"{{"type":"reset","t":{},"balance":{}}}"#, now_ms(), num(balance)));
+                }
+                Some(self.snapshot())
+            }
             Event::Active { asset, period_ms } => {
                 self.asset = asset;
                 self.period_ms = period_ms;
@@ -1003,6 +1048,7 @@ impl Hub {
                     call: o.call,
                     amount: o.amount,
                     expiry_secs: o.expiry_secs,
+                    payout: o.payout,
                     status: "sent",
                     deal_id: String::new(),
                     open_price: None,

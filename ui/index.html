@@ -88,6 +88,9 @@
   .wr .be { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--warn); }
   .wr .lbl { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; margin-top: 4px; }
   .note { color: var(--faint); font-size: 12px; margin-top: 10px; }
+  .acct-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .linkbtn { background: none; border: 1px solid var(--line-2); color: var(--muted); border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600; cursor: pointer; text-transform: none; letter-spacing: 0; white-space: nowrap; }
+  .linkbtn:hover { color: var(--text); border-color: var(--accent); }
   .gate { display: flex; align-items: center; gap: 8px; margin-top: 12px; padding: 7px 10px; border-radius: 8px; background: var(--panel-2); font-size: 12px; }
   .gate.ok { color: var(--up); } .gate.no { color: var(--warn); background: var(--warn-soft); }
   .settings { display: grid; grid-template-columns: auto 1fr; gap: 6px 10px; align-items: center; margin-top: 12px; font-size: 12px; color: var(--muted); }
@@ -147,7 +150,7 @@
 
   .hist-top { display: flex; gap: 12px; align-items: center; margin-bottom: 14px; flex-wrap: wrap; }
   .hist-top label { color: var(--muted); display: flex; gap: 6px; align-items: center; }
-  .tiles { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .tiles { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
   .tile { background: var(--panel-2); border-radius: 8px; padding: 10px 12px; }
   .tile .k { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
   .tile .v { font-size: 18px; font-weight: 650; margin-top: 2px; }
@@ -243,7 +246,7 @@
     </div>
 
     <div class="card">
-      <h2>Paper account <span class="muted" id="acctLbl" style="text-transform:none;letter-spacing:0"></span></h2>
+      <h2 class="acct-head"><span>Paper account <span class="muted" id="acctLbl" style="text-transform:none;letter-spacing:0"></span></span><button class="linkbtn" id="resetBtn" type="button" title="Start the P&amp;L, win/loss count and session trades over">Reset P&amp;L</button></h2>
       <div class="stats">
         <div class="stat"><div class="k">Balance</div><div class="v num" id="bal">—</div></div>
         <div class="stat"><div class="k">P&amp;L</div><div class="v num" id="pnl">—</div></div>
@@ -354,10 +357,10 @@
       <div id="pnlChart"></div>
       <div class="hist-grid">
         <div><h3>By day</h3><div class="scroll"><table><thead><tr>
-          <th>Day</th><th class="r">Trades</th><th class="r">W / L</th><th class="r">Win %</th><th class="r">P&amp;L</th>
+          <th>Day</th><th class="r">Trades</th><th class="r">W / L</th><th class="r">Win %</th><th class="r" title="Per trade, as if every stake were the same">Flat</th><th class="r">P&amp;L</th>
         </tr></thead><tbody id="dayRows"></tbody></table></div></div>
         <div><h3>By pair &amp; timeframe</h3><div class="scroll"><table><thead><tr>
-          <th>Pair</th><th>TF</th><th class="r">Trades</th><th class="r">Win %</th><th class="r">P&amp;L</th>
+          <th>Pair</th><th>TF</th><th class="r">Trades</th><th class="r">Win %</th><th class="r" title="Per trade, as if every stake were the same">Flat</th><th class="r">P&amp;L</th>
         </tr></thead><tbody id="pairRows"></tbody></table></div></div>
       </div>
       <h3 style="margin-top:16px">Trades</h3>
@@ -403,6 +406,20 @@
     <div style="display:flex;gap:8px"><button class="btn ghost" id="autoPickHigh" type="button">Tick pairs paying the minimum or more</button><button class="btn ghost" id="autoPickNone" type="button">Untick all</button></div>
     <div class="picklist" id="autoPickList"></div>
     <div class="dlg-actions"><button class="btn ghost" data-close>Cancel</button><button class="btn" id="autoPickSave">Save</button></div>
+  </div>
+</dialog>
+
+<dialog id="resetDlg">
+  <div class="dlg-head"><h2>Reset P&amp;L?</h2><button class="x" data-close aria-label="Close">×</button></div>
+  <div class="dlg-body">
+    <p style="margin-top:0" id="resetText"></p>
+    <ul class="risk">
+      <li>P&amp;L, the win/loss count, the session trades list and the multiplier after a loss go back to zero.</li>
+      <li>The History tab and everything the bot has learned are kept.</li>
+      <li id="resetOpen"></li>
+      <li id="resetReal"></li>
+    </ul>
+    <div class="dlg-actions"><button class="btn ghost" data-close>Cancel</button><button class="btn" id="resetGo">Reset P&amp;L</button></div>
   </div>
 </dialog>
 
@@ -790,11 +807,24 @@ function renderProof(sig) {
     : 'Its recent picks aren\'t beating break-even, often because a trend broke or the market went choppy. It keeps scoring picks and resumes by itself once they win again. Trade frequency in the account card sets how strict this is.';
 }
 
+// `flat`: what the trades made per 1 staked on each, as if every stake were the
+// same. The multiplier changes how much is staked, not whether picks win, so
+// this is the number to judge a strategy change by.
 function tally(trades) {
-  let w = 0, l = 0, t = 0, pnl = 0;
-  for (const x of trades) { if (x.outcome === 'WIN') w++; else if (x.outcome === 'LOSS') l++; else t++; pnl += x.pnl; }
-  return { w, l, t, n: trades.length, pnl, rate: w + l ? w / (w + l) : null };
+  let w = 0, l = 0, t = 0, pnl = 0, flat = 0;
+  for (const x of trades) {
+    if (x.outcome === 'WIN') { w++; flat += x.payout ?? (x.stake ? x.pnl / x.stake : 0); }
+    else if (x.outcome === 'LOSS') { l++; flat--; }
+    else t++;
+    pnl += x.pnl;
+  }
+  const n = trades.length;
+  return { w, l, t, n, pnl, rate: w + l ? w / (w + l) : null, flat: n ? flat / n : null };
 }
+
+// Below this many trades a flat-stake result is mostly luck.
+const JUDGE_MIN = 300;
+const fmtFlat = f => f == null ? '—' : (f >= 0 ? '+' : '−') + Math.abs(f * 100).toFixed(1) + '%';
 
 function renderAccount() {
   if (!S.cfg) return;
@@ -989,6 +1019,19 @@ function demoSummary() {
   return `${done.length} orders, ${pct(won / done.length)} won, ${fmtMoney(profit)}`;
 }
 $('demoGo').addEventListener('click', () => { $('demoDlg').close(); setting('mode', 'demo'); });
+$('resetBtn').addEventListener('click', () => {
+  const st = S.status;
+  if (!st) return;
+  const poBal = st.mode === 'real' ? st.poReal : st.poDemo;
+  const to = st.sync && poBal != null ? `your Pocket Option ${st.mode === 'real' ? 'real-money' : 'demo'} balance, ${poBal.toFixed(2)}` : `the paper balance, ${st.startBalance.toFixed(2)}`;
+  const pnl = st.balance - st.startBalance;
+  $('resetText').textContent = `The account starts over at ${to}. Current P&L: ${fmtMoney(pnl)}.`;
+  const showLi = (id, text) => { $(id).textContent = text; $(id).style.display = text ? '' : 'none'; };
+  showLi('resetOpen', S.open ? 'The open trade still settles, into the new account.' : '');
+  showLi('resetReal', st.mode === 'real' ? `The real-money loss limit keeps counting (${fmtMoney(st.realPnl)} so far).` : '');
+  $('resetDlg').showModal();
+});
+$('resetGo').addEventListener('click', () => { $('resetDlg').close(); setting('resetPnl', '1'); });
 $('riskAck').addEventListener('change', () => { $('real1Next').disabled = !($('riskAck').checked && Number($('lossLimit').value) > 0); });
 $('lossLimit').addEventListener('input', () => { $('real1Next').disabled = !($('riskAck').checked && Number($('lossLimit').value) > 0); });
 $('real1Next').addEventListener('click', () => {
@@ -1177,6 +1220,7 @@ function renderHistory() {
     ['Trades', t.n, `${t.w}W · ${t.l}L · ${t.t}T`],
     ['Win rate', pct(t.rate), `break-even ${pct(be())}`, t.rate == null ? '' : t.rate > be() ? 'up' : 'down'],
     ['Net P&L', t.n ? fmtMoney(t.pnl) : '—', staked ? `${(t.pnl / staked * 100).toFixed(1)}% of staked` : '', t.pnl > 0 ? 'up' : t.pnl < 0 ? 'down' : ''],
+    ['At a flat stake', fmtFlat(t.flat), !t.n ? 'per trade, without the multiplier' : t.n < JUDGE_MIN ? `per trade · only ${t.n} trades, too few to judge` : 'per trade, without the multiplier', t.flat > 0 ? 'up' : t.flat < 0 ? 'down' : ''],
     ['Max drawdown', t.n ? dd.toFixed(2) : '—', 'peak to trough'],
     ['Best day', bestDay ? fmtMoney(bestDay[1]) : '—', bestDay ? bestDay[0] : ''],
   ].map(([k, v, s, cls]) => `<div class="tile"><div class="k">${k}</div><div class="v num ${cls || ''}">${v}</div><div class="s">${s}</div></div>`).join('');
@@ -1193,13 +1237,13 @@ function renderHistory() {
   $('dayRows').innerHTML = days.size ? [...days.entries()].reverse().map(([day, v]) => {
     const d = tally(v);
     return `<tr><td class="num">${day}</td><td class="r num">${d.n}</td><td class="r num">${d.w} / ${d.l}</td>
-      <td class="r num ${d.rate > be() ? 'up' : 'down'}">${pct(d.rate)}</td><td class="r num ${cls(d.pnl)}">${fmtMoney(d.pnl)}</td></tr>`;
-  }).join('') : `<tr><td colspan="5" class="empty">No saved trades yet.</td></tr>`;
+      <td class="r num ${d.rate > be() ? 'up' : 'down'}">${pct(d.rate)}</td><td class="r num ${cls(d.flat)}">${fmtFlat(d.flat)}</td><td class="r num ${cls(d.pnl)}">${fmtMoney(d.pnl)}</td></tr>`;
+  }).join('') : `<tr><td colspan="6" class="empty">No saved trades yet.</td></tr>`;
 
   $('pairRows').innerHTML = pairs.size ? [...pairs.entries()].map(([k, v]) => [k.split('|'), tally(v)]).sort((a, b) => b[1].n - a[1].n).map(([[a, tf], d]) =>
     `<tr><td>${esc(pairName(a))}</td><td>${tfLabel(Number(tf) || 60)}</td><td class="r num">${d.n}</td>
-     <td class="r num ${d.rate > be() ? 'up' : 'down'}">${pct(d.rate)}</td><td class="r num ${cls(d.pnl)}">${fmtMoney(d.pnl)}</td></tr>`).join('') :
-    `<tr><td colspan="5" class="empty">—</td></tr>`;
+     <td class="r num ${d.rate > be() ? 'up' : 'down'}">${pct(d.rate)}</td><td class="r num ${cls(d.flat)}">${fmtFlat(d.flat)}</td><td class="r num ${cls(d.pnl)}">${fmtMoney(d.pnl)}</td></tr>`).join('') :
+    `<tr><td colspan="6" class="empty">—</td></tr>`;
 
   const recent = list.slice(-500).reverse();
   $('histRows').innerHTML = recent.length ? recent.map(x => tradeRow(x, true)).join('') :

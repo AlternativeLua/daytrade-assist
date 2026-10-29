@@ -49,6 +49,8 @@ pub struct Paper {
     pub payout: f64,
     pub martingale: Martingale,
     pub step: u32,
+    /// Pocket Option refused a stake this big, so a run that gets here ends.
+    pub stake_cap: f64,
     pub open: Option<Trade>,
     pub wins: u32,
     pub losses: u32,
@@ -70,6 +72,7 @@ impl Paper {
             payout,
             martingale,
             step: 0,
+            stake_cap: f64::INFINITY,
             open: None,
             wins: 0,
             losses: 0,
@@ -97,10 +100,24 @@ impl Paper {
     }
 
     /// The step the next trade is sized at. A multiplied stake the balance
-    /// can't cover ends the run, so the account goes back to the base amount
-    /// instead of skipping every signal from then on.
+    /// can't cover, or that Pocket Option won't take, ends the run, so the
+    /// account goes back to the base amount instead of skipping every signal
+    /// from then on.
     fn next_step(&self) -> u32 {
-        if self.step > 0 && self.balance < self.stake_at(self.step) { 0 } else { self.step }
+        let stake = self.stake_at(self.step);
+        if self.step > 0 && (self.balance < stake || stake >= self.stake_cap) { 0 } else { self.step }
+    }
+
+    /// Sets the multiplier step after a trade sized at `step` ended in
+    /// `outcome`: a win resets it, a loss multiplies until the last step, a
+    /// tie keeps it.
+    pub fn step_after(&mut self, step: u32, outcome: Outcome) {
+        self.step = match outcome {
+            Outcome::Win => 0,
+            Outcome::Loss if step < self.martingale.steps => step + 1,
+            Outcome::Tie if step <= self.martingale.steps => step,
+            Outcome::Loss | Outcome::Tie => 0,
+        };
     }
 
     /// Whether the next trade continues a run of losses at a multiplied stake.
@@ -163,6 +180,19 @@ impl Paper {
         }
     }
 
+    /// Starts the account over at `balance`: P&L, the win/loss count, stake
+    /// totals and the multiplier after a loss go back to zero. An open trade
+    /// is kept and settles into the new account.
+    pub fn reset(&mut self, balance: f64) {
+        let open = self.open;
+        *self = Self {
+            stake_pct: self.stake_pct,
+            stake_cap: self.stake_cap,
+            ..Self::new(balance, self.base_stake, self.payout, self.martingale)
+        };
+        self.open = open;
+    }
+
     /// Drops the open trade without a result, for when its prices stop arriving.
     /// Nothing was taken from the balance when it opened, so nothing is refunded.
     pub fn void(&mut self) -> Option<Trade> {
@@ -182,15 +212,14 @@ impl Paper {
         } else {
             Outcome::Loss
         };
+        self.step_after(trade.step, outcome);
         let pnl = match outcome {
             Outcome::Win => {
                 self.wins += 1;
-                self.step = 0;
                 trade.stake * trade.payout
             }
             Outcome::Loss => {
                 self.losses += 1;
-                self.step = if trade.step < self.martingale.steps { trade.step + 1 } else { 0 };
                 -trade.stake
             }
             Outcome::Tie => {
@@ -315,6 +344,48 @@ mod tests {
         // 90 left covers neither 210 nor the 100 base: now it really can't trade.
         assert_eq!(p.next_stake(), 100.0);
         assert!(!p.can_afford());
+    }
+
+    #[test]
+    fn reset_starts_over_but_keeps_the_open_trade() {
+        let mut p = Paper::new(100.0, 10.0, 0.9, Martingale { steps: 2, mult: 2.0 });
+        p.stake_pct = 5.0;
+        p.open(Side::Call, 1.0, 0);
+        p.settle(&closing_at(0, 0.9));
+        p.open(Side::Call, 1.0, 1);
+        p.reset(250.0);
+        assert_eq!((p.balance, p.start_balance, p.wins, p.losses, p.step), (250.0, 250.0, 0, 0, 0));
+        assert_eq!((p.staked, p.max_drawdown, p.stake_pct), (0.0, 0.0, 5.0));
+        assert!(p.settle(&closing_at(1, 1.1)).is_some());
+        assert_eq!(p.wins, 1);
+    }
+
+    #[test]
+    fn a_stake_pocket_option_refused_ends_the_run() {
+        let mut p = Paper::new(10_000.0, 100.0, 0.92, Martingale { steps: 4, mult: 2.1 });
+        p.stake_cap = 441.0;
+        p.open(Side::Call, 1.0, 0);
+        p.settle(&closing_at(0, 0.9));
+        assert_eq!(p.next_stake(), 210.0);
+        p.open(Side::Call, 1.0, 1);
+        p.settle(&closing_at(1, 0.9));
+        // 441 was refused before, so the run starts over at the base amount.
+        assert_eq!((p.in_run(), p.next_stake()), (false, 100.0));
+    }
+
+    #[test]
+    fn the_step_can_follow_another_result() {
+        let mut p = Paper::new(1000.0, 10.0, 0.9, Martingale { steps: 2, mult: 2.0 });
+        p.open(Side::Call, 1.0, 0);
+        p.settle(&closing_at(0, 0.9));
+        assert_eq!(p.step, 1);
+        // Pocket Option paid it as a win.
+        p.step_after(0, Outcome::Win);
+        assert_eq!(p.next_stake(), 10.0);
+        p.step_after(2, Outcome::Loss);
+        assert_eq!(p.step, 0);
+        p.step_after(1, Outcome::Tie);
+        assert_eq!(p.next_stake(), 20.0);
     }
 
     #[test]

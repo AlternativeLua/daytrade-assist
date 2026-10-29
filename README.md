@@ -17,7 +17,7 @@ open "dist/Daytrade Assist.app"    # or drag it into /Applications
 
 - **Pair:** the dropdown at the top left lists Pocket Option pairs that are live, saved pairs with no live prices, and four simulated `DEMO` pairs so you can try the app before connecting.
 - **Timeframe:** 15s, 30s, 1m, 2m, 5m or 15m. This sets both the candle size and the trade expiry. Switching retrains from that pair's saved ticks in well under a second.
-- **History tab:** every live trade, across sessions. You can filter by pair, timeframe, feed and period.
+- **History tab:** every live trade, across sessions. You can filter by pair, timeframe, feed and period. **At a flat stake** (and the *Flat* column by day and by pair) shows what the trades made per 1 staked, as if every stake were the same. The multiplier changes how much is staked, not whether picks win, so judge strategy changes by this figure, and only after a few hundred trades. Below 300 trades the tile says so.
 
 The app keeps its data in `~/Library/Application Support/Daytrade Assist` on macOS, or `%APPDATA%\Daytrade Assist` on Windows:
 - `ticks/`: one log per pair, used for training on the next start.
@@ -94,6 +94,10 @@ How orders are placed:
 - The extension sends Pocket Option's own `openOrder` message, the same one the site's Buy buttons send, through your open Pocket Option tab.
 - It only sends an order on a connection whose login matches the order's account: demo orders on a demo login, real orders on a real-money login. A mismatch is refused and shown in the app, never guessed.
 - An order the extension hasn't picked up within 3 seconds is dropped, never placed late.
+- Pocket Option's result decides the multiplier, not the paper trade's. Its entry and exit can be a tick away from the app's candle, so the two sometimes disagree. When a signal arrives before the last order's result, it waits for it (up to 5 seconds into the candle on 1m) and is skipped if it doesn't come in time. With no result 5 seconds after expiry, the paper result is used.
+- An order that is never placed (refused by Pocket Option, no tab streaming the pair, or not picked up in time) isn't booked as a paper trade. Any run of losses ends there, because the multiplied stake meant to recover it never went in. When Pocket Option refuses an amount as too big (`IncorrectMaxAmount`), later runs end before reaching that amount.
+- A candle whose closing price arrives late (prices stalled for a while) isn't traded: the trade has to open within the first tenth of the candle, between 1 and 5 seconds. Otherwise Pocket Option would run a full expiry from the late entry while the paper trade got only the rest of the candle.
+- Each order records the payout the paper trade was priced at, next to what Pocket Option paid, in `pocket-option-orders.jsonl`.
 
 **Pause / Continue** (top right) stops all new trades: paper, demo and real. Signals and learning keep running.
 
@@ -108,6 +112,8 @@ Each live candle is appended to `logs/decisions-YYYY-MM-DD.jsonl` in the data fo
 **Payout filter.** The bridge also reads Pocket Option's asset table, so the app knows each pair's live payout and whether it's open. Only pairs paying **85% or more** are traded (`--min-payout`). Below that, signals still show but no trade is placed. The **Payouts** tab lists every OTC currency pair by current payout. Pocket Option only streams prices for pairs you open, so open a high-payout pair there to trade it. Each trade is priced at the payout it opened with.
 
 **Balance** (*Balance* in the account card). Either a paper balance you type in (`--balance`, default 1000), or **Sync with Pocket Option**: the account then follows the balance Pocket Option reports. That's the demo account's balance when trades go to demo or nowhere, and the real account's in real-money mode. % stakes and the check that a stake is affordable then use your actual balance. The bridge (0.6.0 or newer) reads the balance when the Pocket Option tab loads and after each trade, so reload the tab if it shows *Waiting for your balance*.
+
+**Reset P&L** (top right of the account card) starts the account over at the paper balance, or at your Pocket Option balance when synced. P&L, the win/loss count, the session's trades and the multiplier after a loss go back to zero. The History tab, training and the real-money loss limit's count are kept, and an open trade still settles into the new account.
 
 **Stake as a % of the balance** (`--stake-pct`, *Stake → % of balance* in the app). Each run of trades starts at that % of the paper balance, at least 1. A multiplied stake after a loss scales the run's first stake, not the lower balance. With *Sync with Pocket Option* it's a % of your Pocket Option balance; otherwise of the paper balance.
 

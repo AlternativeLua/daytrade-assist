@@ -358,6 +358,14 @@ fn auto_mode_trades_another_pair() {
         let s = snapshot(&addr);
         s.contains(r#""asset":"GBPUSD_otc","tf":1,"source":"feed""#) && s.contains(r#""payout":0.9,"#)
     });
+    assert!(!snapshot(&addr).contains(r#""balance":1000,"startBalance":1000,"#));
+
+    // Resetting the P&L starts the account over and clears the session's trades, not the journal.
+    post("/api/settings", Some(&ui), "resetPnl=1");
+    wait_for("the reset account", || {
+        let s = snapshot(&addr);
+        s.contains(r#""balance":1000,"startBalance":1000,"#) && s.contains(r#""trades":[]"#) && s.contains(r#""journal":[{"#)
+    });
 }
 
 #[test]
@@ -485,6 +493,9 @@ fn auto_mode_keeps_to_its_pair_list_and_stays_on_a_losing_pair() {
     post("/ingest", ext, &format!("stream\n{}", flip("GBPUSD_otc", start + 590)));
     let first = orders();
     assert!(first.iter().all(|l| l.contains(",GBPUSD_otc,")) && first.len() == 1, "{first:?}");
+    // Pocket Option settles it as a loss too; its result is what sizes the next stake.
+    let req = first[0].split(',').nth(1).unwrap();
+    post("/ingest", ext, &format!("orders\nclosed,{req},deal-1,-5,1.0848\n"));
 
     // All pairs allowed again. Paused, the loss settles without a new trade.
     post("/api/settings", Some(&ui), "autoList=&paused=1");
@@ -501,4 +512,74 @@ fn auto_mode_keeps_to_its_pair_list_and_stays_on_a_losing_pair() {
     post("/ingest", ext, &format!("stream\nGBPUSD_otc,{}.5,{:.5}\nGBPUSD_otc,{}.0,1.08500\n", start + 591, close(start + 591), start + 592));
     let next = orders();
     assert!(!next.is_empty() && next.iter().all(|l| l.contains(",GBPUSD_otc,") && l.contains(",10.5,")), "{next:?}");
+}
+
+#[test]
+fn the_multiplier_follows_what_pocket_option_paid() {
+    let addr = free_addr();
+    let dir = std::env::temp_dir().join(format!("daytrade-results-{}", std::process::id()));
+    let child = Command::new(BIN)
+        .args(["pocket", "--quiet", "--no-color", "--ui-addr", &addr, "--data-dir"])
+        .arg(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _running = Running(child, dir.clone());
+    wait_for("the UI server", || TcpStream::connect(&addr).is_ok());
+    let ext = Some("chrome-extension://smoke-test");
+    let ui = format!("http://{addr}");
+    let post = |path: &str, origin: Option<&str>, body: &str| {
+        let r = request(&addr, "POST", path, origin, body);
+        assert!(r.starts_with("HTTP/1.1 200"), "{path}: {r}");
+    };
+    let order = || {
+        let r = request(&addr, "GET", "/bridge/orders", ext, "");
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let lines: Vec<String> = r.split("\r\n\r\n").nth(1).unwrap().lines().map(str::to_owned).collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let f: Vec<String> = lines[0].split(',').map(str::to_owned).collect();
+        (f[1].clone(), f[4].clone())
+    };
+
+    // One-second candles that alternate colour: every paper trade wins.
+    let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 600;
+    let close = |k: i64| if k % 2 == 0 { 1.0852 } else { 1.0848 };
+    let candle = |k: i64| format!("EURUSD_otc,{k}.0,1.08500\nEURUSD_otc,{k}.5,{:.5}\n", close(k));
+    post("/ingest", ext, "assets\nEURUSD_otc,92,1,currency,EUR/USD OTC\n");
+    post("/ingest", ext, &format!("history\n{}", (start..start + 590).map(candle).collect::<String>()));
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 590)));
+    wait_for("EURUSD_otc to go live", || snapshot(&addr).contains(r#""asset":"EURUSD_otc""#));
+    post("/api/select", Some(&ui), "asset=EURUSD_otc&tf=1");
+    post("/api/settings", Some(&ui), "mode=demo&stake=5&mult=2.1");
+    wait_for("demo trading on 1s candles", || {
+        let s = snapshot(&addr);
+        s.contains(r#""tf":1,"#) && s.contains(r#""phase":"live""#) && s.contains(r#""mode":"demo""#) && s.contains(r#""stake":5,"#)
+    });
+
+    // Paper wins, but Pocket Option settled it as a loss: the next stake is multiplied.
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 591)));
+    let (req, amount) = order();
+    assert_eq!(amount, "5");
+    post("/ingest", ext, &format!("orders\nopened,{req},deal-1,1.085\nclosed,{req},deal-1,-5,1.0849\n"));
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 592)));
+    let (req, amount) = order();
+    assert_eq!(amount, "10.5");
+
+    // Pocket Option refuses the amount: no trade happened, so it isn't booked and the run ends.
+    post("/ingest", ext, &format!("orders\nfailed,{req},IncorrectMaxAmount\n"));
+    wait_for("the refused order", || snapshot(&addr).contains(r#""status":"failed""#));
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 593)));
+    let (req, amount) = order();
+    assert_eq!(amount, "5");
+    let s = snapshot(&addr);
+    assert!(s.matches(r#""outcome":"#).count() == 2 && !s.contains(r#""stake":10.5,"#), "{s}");
+
+    // The next signal waits for this order's result before its stake is set, then opens.
+    post("/ingest", ext, &format!("stream\nEURUSD_otc,{}.0,1.08500\n", start + 594));
+    wait_for("the paper trade to settle", || snapshot(&addr).matches(r#""outcome":"WIN""#).count() == 4);
+    assert_eq!(snapshot(&addr).matches(r#""requestId""#).count(), 3);
+    post("/ingest", ext, &format!("orders\nclosed,{req},deal-3,4.6,1.0852\n"));
+    let (_, amount) = order();
+    assert_eq!(amount, "5");
 }

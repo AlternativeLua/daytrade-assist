@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use crate::Config;
 use crate::candle::{Candle, MIN_PERIOD_MS};
-use crate::feed::{AssetId, Input, Registry, Tick, TradeMode};
+use crate::feed::{AssetId, Input, OrderResult, Registry, Tick, TradeMode};
 use crate::latency::{Histogram, Ns};
 use crate::paper::{Martingale, Outcome, Paper, Settlement, Trade};
 use crate::power::{Awake, KeepAwake};
@@ -26,6 +26,48 @@ const TRAINING_SAVE_SECS: u64 = 60;
 const STOPPED_MS: i64 = 30_000;
 /// Pairs that sent prices this recently count as streaming.
 const STREAMING_MS: i64 = 10_000;
+/// How long after its expiry to wait for an order's result from Pocket Option
+/// before the paper result decides the next stake instead.
+const RESULT_WAIT_MS: i64 = 5_000;
+
+/// How far into a candle a trade may still open. A candle whose closing tick
+/// comes later than this (prices stalled) is skipped: Pocket Option would
+/// time a whole expiry from the late entry while the paper trade got the rest
+/// of the candle, so the two would be different trades.
+fn entry_window_ms(period_ms: i64) -> i64 {
+    (period_ms / 10).clamp(1_000, 5_000)
+}
+
+fn late_entry(ts_ms: i64, period_ms: i64) -> bool {
+    ts_ms.rem_euclid(period_ms) > entry_window_ms(period_ms)
+}
+
+/// A trade mirrored to Pocket Option. Its result there, not the paper one,
+/// sets the multiplier for the next trade, because that's what the account
+/// was paid. The two can differ by a tick at entry or exit.
+struct Mirrored {
+    request_id: String,
+    on: (AssetId, i64),
+    step: u32,
+    stake: f64,
+    /// Whether the paper trade has settled.
+    settled: bool,
+    /// Pocket Option's result, when it came before the paper trade settled.
+    result: Option<Outcome>,
+    /// After this the paper result stands, so a missing result can't stop trading.
+    until_ms: i64,
+}
+
+/// A signal that came while the last order's result was still due. It opens
+/// when the result arrives, if that's still early enough in the candle.
+#[derive(Clone, Copy)]
+struct Deferred {
+    id: AssetId,
+    period_ms: i64,
+    side: Side,
+    best: Option<Pick>,
+    slot: i64,
+}
 
 pub fn is_demo(name: &str) -> bool {
     name.starts_with("DEMO:")
@@ -137,6 +179,9 @@ pub struct Session {
     /// Pocket Option only reports them when its tab loads or after a trade.
     po_balance: [Option<f64>; 2],
     balance_path: Option<PathBuf>,
+    /// The Pocket Option order behind the latest trade, until its result is in.
+    mirrored: Option<Mirrored>,
+    deferred: Option<Deferred>,
 }
 
 impl Session {
@@ -227,6 +272,8 @@ impl Session {
             sync: false,
             po_balance,
             balance_path,
+            mirrored: None,
+            deferred: None,
         })
     }
 
@@ -317,6 +364,9 @@ impl Session {
                     if let Some(list) = change.auto_list {
                         self.auto_list = list;
                     }
+                    if change.reset_pnl {
+                        self.reset_pnl();
+                    }
                     self.push_status();
                 }
                 Input::Balance { demo, balance } => {
@@ -328,6 +378,7 @@ impl Session {
                     self.apply_sync(false);
                     self.push_status();
                 }
+                Input::OrderResult { request_id, result } => self.on_order_result(&request_id, result),
                 Input::Flush(done) => {
                     self.save_training();
                     self.flush_logs()?;
@@ -551,32 +602,131 @@ impl Session {
             return Ok(());
         }
         let Some(side) = sig.side else { return Ok(()) };
-        if !self.auto_allows(id) || self.held_run().is_some_and(|run| run != (id, period_ms)) {
+        if !self.auto_may_trade(id, period_ms) || (self.live && late_entry(t.ts_ms, period_ms)) {
             return Ok(());
         }
-        // Only pairs of the same kind as the one on screen: live feeds, or simulated demo pairs.
+        if self.live && self.awaiting_result() {
+            // The first pair to signal in a candle gets it, as when nothing is waited for.
+            let slot = t.ts_ms.div_euclid(period_ms);
+            if self.deferred.is_none_or(|d| d.slot != slot) {
+                self.deferred = Some(Deferred { id, period_ms, side, best: sig.best, slot });
+            }
+            return Ok(());
+        }
+        self.open_on(id, period_ms, side, sig.best, t);
+        Ok(())
+    }
+
+    /// Whether auto mode may open a trade on this pair now: it's on the list,
+    /// holds the current run of losses if there is one, is the same kind of
+    /// pair as the one on screen (live feed or simulated demo), and is open
+    /// and paying enough.
+    fn auto_may_trade(&self, id: AssetId, period_ms: i64) -> bool {
         let demo = is_demo(&self.series[id as usize].name);
         let same_kind = self.active.is_some_and(|a| is_demo(&self.series[a as usize].name) == demo);
-        let Some((payout, _)) = self.payout_of(id).filter(|_| same_kind && self.tradeable(id)) else {
-            return Ok(());
-        };
+        self.auto_allows(id) && self.held_run().is_none_or(|run| run == (id, period_ms)) && same_kind && self.tradeable(id)
+    }
+
+    /// Opens a paper trade on `id` at its own payout, mirrors it to Pocket
+    /// Option when that's on, and shows it.
+    fn open_on(&mut self, id: AssetId, period_ms: i64, side: Side, best: Option<Pick>, t: Tick) -> bool {
+        let Some((payout, _)) = self.payout_of(id) else { return false };
         self.paper.payout = payout;
         let opened = self.paper.open(side, t.price, t.ts_ms.div_euclid(period_ms));
         self.paper.payout = self.payout_or_default();
-        let Some(trade) = self.paper.open.filter(|_| opened) else { return Ok(()) };
+        let Some(trade) = self.paper.open.filter(|_| opened) else { return false };
         self.trade_on = Some((id, period_ms));
-        self.open_pick = sig.best;
+        self.open_pick = best;
         self.place_order(id, trade, period_ms, t.ts_ms);
         if let Some(ui) = &self.ui {
-            ui.send(Event::Opened(Some((self.series[id as usize].name.clone(), period_ms, trade, sig.best))));
+            ui.send(Event::Opened(Some((self.series[id as usize].name.clone(), period_ms, trade, best))));
         }
         self.push_status();
-        Ok(())
+        true
+    }
+
+    /// Whether the last order's result from Pocket Option is still due, so
+    /// the next trade's stake isn't known yet. Past its deadline the paper
+    /// result stands.
+    fn awaiting_result(&mut self) -> bool {
+        let Some(m) = &self.mirrored else { return false };
+        if now_ms() < m.until_ms {
+            return true;
+        }
+        self.mirrored = None;
+        false
+    }
+
+    /// Pocket Option's result for an order. A loss there multiplies the next
+    /// stake and a win resets it, whatever the paper trade said. An order that
+    /// was never placed isn't a trade: its paper trade is dropped and the run
+    /// of losses ends, since the multiplied stake it was meant to recover with
+    /// never went in.
+    fn on_order_result(&mut self, request_id: &str, result: OrderResult) {
+        let Some(m) = self.mirrored.as_mut().filter(|m| m.request_id == request_id) else { return };
+        match result {
+            OrderResult::Failed { too_big } => {
+                if too_big {
+                    self.paper.stake_cap = self.paper.stake_cap.min(m.stake);
+                }
+                let settled = m.settled;
+                self.mirrored = None;
+                if !settled && self.paper.void().is_some() {
+                    self.trade_on = None;
+                    self.open_pick = None;
+                    self.open_mirror = TradeMode::Off;
+                    if let Some(ui) = &self.ui {
+                        ui.send(Event::Opened(None));
+                    }
+                }
+                self.paper.step = 0;
+                self.run_on = None;
+                self.open_deferred();
+            }
+            OrderResult::Closed { profit } => {
+                let outcome = if profit > 0.0 {
+                    Outcome::Win
+                } else if profit < 0.0 {
+                    Outcome::Loss
+                } else {
+                    Outcome::Tie
+                };
+                if !m.settled {
+                    m.result = Some(outcome);
+                    return;
+                }
+                let (step, on) = (m.step, m.on);
+                self.mirrored = None;
+                self.paper.step_after(step, outcome);
+                self.run_on = (self.paper.step > 0).then_some(on);
+                self.open_deferred();
+            }
+        }
+        self.push_status();
+    }
+
+    /// Opens the signal held back while waiting for a result, if its candle
+    /// has only just started and nothing has changed that rules it out.
+    fn open_deferred(&mut self) {
+        let Some(d) = self.deferred.take() else { return };
+        let Some(t) = self.series.get(d.id as usize).and_then(|s| s.ticks.back().copied()) else { return };
+        let fresh = t.ts_ms.div_euclid(d.period_ms) == d.slot && !late_entry(t.ts_ms, d.period_ms);
+        let allowed = if self.auto { self.auto_may_trade(d.id, d.period_ms) } else { self.active == Some(d.id) && self.can_trade };
+        if fresh && allowed && !self.paused && self.paper.open.is_none() && d.period_ms == self.learner.agg.period_ms() {
+            self.open_on(d.id, d.period_ms, d.side, d.best, t);
+        }
     }
 
     /// Settles the open trade on `closed`, and counts it toward the real-money loss limit.
     fn settle(&mut self, closed: &Candle) -> Option<Settlement> {
         let s = self.paper.settle(closed)?;
+        if let Some(m) = self.mirrored.as_mut().filter(|m| Some(m.on) == self.trade_on) {
+            m.settled = true;
+            if let Some(outcome) = m.result {
+                self.paper.step_after(m.step, outcome);
+                self.mirrored = None;
+            }
+        }
         self.run_on = if self.paper.step > 0 { self.trade_on } else { None };
         self.trade_on = None;
         if std::mem::replace(&mut self.open_mirror, TradeMode::Off) == TradeMode::Real {
@@ -622,6 +772,7 @@ impl Session {
         self.paper.void();
         self.trade_on = None;
         self.open_pick = None;
+        self.mirrored = None;
         if std::mem::replace(&mut self.open_mirror, TradeMode::Off) == TradeMode::Real {
             self.count_real(-trade.stake);
         }
@@ -653,6 +804,7 @@ impl Session {
 
     /// Mirrors a paper trade to Pocket Option when that's switched on.
     fn place_order(&mut self, id: AssetId, trade: Trade, period_ms: i64, time_ms: i64) {
+        self.mirrored = None;
         let asset = &self.series[id as usize].name;
         let Some(ui) = &self.ui else { return };
         if self.mode == TradeMode::Off || is_demo(asset) {
@@ -660,13 +812,25 @@ impl Session {
         }
         self.order_seq += 1;
         self.open_mirror = self.mode;
+        let request_id = (now_ms() * 100 + (self.order_seq % 100) as i64).to_string();
+        let amount = (trade.stake * 100.0).round() / 100.0;
+        self.mirrored = Some(Mirrored {
+            request_id: request_id.clone(),
+            on: (id, period_ms),
+            step: trade.step,
+            stake: amount,
+            settled: false,
+            result: None,
+            until_ms: now_ms() + period_ms + RESULT_WAIT_MS,
+        });
         ui.place_order(OrderSent {
             account: self.mode,
-            request_id: (now_ms() * 100 + (self.order_seq % 100) as i64).to_string(),
+            request_id,
             asset: asset.clone(),
             call: trade.side == Side::Call,
-            amount: (trade.stake * 100.0).round() / 100.0,
+            amount,
             expiry_secs: period_ms / 1000,
+            payout: trade.payout,
             time_ms,
         });
     }
@@ -961,6 +1125,18 @@ impl Session {
         }
     }
 
+    /// Starts the account's P&L over, at the Pocket Option balance when
+    /// synced. The real-money loss limit keeps counting, so this can't be used
+    /// to get round it.
+    fn reset_pnl(&mut self) {
+        let balance = self.synced_balance().unwrap_or(self.balance);
+        self.paper.reset(balance);
+        self.run_on = None;
+        if let Some(ui) = &self.ui {
+            ui.send(Event::AccountReset { balance });
+        }
+    }
+
     /// Keeps what the engine has learned, starts a fresh account and stats.
     fn reset_account(&mut self) {
         self.paper = self.new_paper();
@@ -989,7 +1165,12 @@ impl Session {
             let new_slot = self.learner.agg.slot(tick.ts_ms);
             // Payout gating and pausing only apply live; history replays show what the rules would do.
             let allowed = !self.live || (self.can_trade && !self.paused);
-            let opened = !auto && allowed && sig.side.is_some_and(|side| self.paper.open(side, tick.price, new_slot));
+            let late = self.live && late_entry(tick.ts_ms, period_ms);
+            let waiting = !auto && self.live && sig.side.is_some() && self.awaiting_result();
+            let opened = !auto && allowed && !late && !waiting && sig.side.is_some_and(|side| self.paper.open(side, tick.price, new_slot));
+            if let (true, true, false, Some(side), Some(id)) = (waiting, allowed, late, sig.side, self.active) {
+                self.deferred = Some(Deferred { id, period_ms, side, best: sig.best, slot: new_slot });
+            }
             if opened {
                 self.trade_on = self.active.map(|id| (id, period_ms));
             }
@@ -1038,6 +1219,10 @@ impl Session {
                 }
                 let skipped = if auto {
                     "auto mode trades from all pairs"
+                } else if allowed && late {
+                    "the candle closed late, too late to enter"
+                } else if allowed && waiting {
+                    "waiting for Pocket Option's result of the last trade"
                 } else if !allowed && self.paused {
                     "paused"
                 } else if allowed {
@@ -1339,5 +1524,22 @@ impl Printer {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_entries_are_skipped() {
+        // One-minute candles: up to 5 s in. 15-second ones: 1.5 s. Short candles: 1 s.
+        assert!(!late_entry(120_000 + 5_000, 60_000));
+        assert!(late_entry(120_000 + 5_001, 60_000));
+        assert!(late_entry(120_000 + 50_000, 60_000));
+        assert!(!late_entry(30_000 + 1_500, 15_000));
+        assert!(late_entry(30_000 + 1_600, 15_000));
+        assert!(!late_entry(5_000 + 1_000, 5_000));
+        assert!(late_entry(5_000 + 1_001, 5_000));
     }
 }
