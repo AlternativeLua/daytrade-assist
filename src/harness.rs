@@ -34,6 +34,8 @@ pub struct Settings {
     pub params: Params,
     pub calibration: Option<Calibration>,
     pub seed: u64,
+    /// Bounce entry: the longest wait in ms (-1 for the entry window) and whether to place on a miss.
+    pub bounce: Option<(i64, bool)>,
 }
 
 #[derive(Clone, Debug)]
@@ -54,6 +56,22 @@ pub struct TradeRow {
     /// Per 1 staked: the payout on a win, -1 on a loss, 0 on a tie.
     pub flat: f64,
     pub holdout: bool,
+    /// Ms after the candle close the trade entered, and whether on a tick against it.
+    pub wait_ms: i64,
+    pub bounced: bool,
+}
+
+/// A signal waiting for a tick against its direction.
+struct Pending {
+    side: Side,
+    rule: String,
+    claimed: f64,
+    lower: f64,
+    track: f64,
+    from: Tick,
+    /// The last tick seen, which a miss enters at when the deadline falls between ticks.
+    last: Tick,
+    until_ts: i64,
 }
 
 /// Replays one pair on one timeframe at one level.
@@ -72,7 +90,37 @@ fn replay_one(s: &Settings, pair: &str, ticks: &[Tick], tf: i64, level: Frequenc
     let cut = t0 + ((t1 - t0) as f64 * (1.0 - s.holdout)) as i64;
     let mut out = Vec::new();
     let mut open: Option<(String, f64, f64, f64)> = None;
+    let mut pending: Option<Pending> = None;
+    let window = crate::session::entry_window_ms(tf);
+    let wait = s.bounce.map(|(w, _)| if w < 0 { window } else { w.min(window) });
     for &t in ticks {
+        // A bounce entry waiting for a tick against it enters there, or at the end of the wait.
+        if let Some(pd) = &mut pending {
+            let against = match pd.side {
+                Side::Call => t.price < pd.last.price,
+                Side::Put => t.price > pd.last.price,
+            };
+            let slot = agg.slot(pd.from.ts_ms);
+            // The wait ends first: a tick after the deadline can't be the entry, however it moves.
+            let timed_out = t.ts_ms >= pd.until_ts;
+            if against || timed_out {
+                let pd = pending.take().unwrap();
+                // On a miss, the entry is the last tick before the deadline, inside the signal's candle.
+                let against = against && !timed_out;
+                let at = if against { Some(t) } else if s.bounce.is_some_and(|(_, place)| place) { Some(pd.last) } else { None };
+                if let Some(at) = at.filter(|at| agg.slot(at.ts_ms) == slot) {
+                    if paper.open.is_none() && paper.open(pd.side, at.price, slot) {
+                        if let Some(tr) = &mut paper.open {
+                            tr.wait_ms = at.ts_ms - pd.from.ts_ms;
+                            tr.bounced = against;
+                        }
+                        open = Some((pd.rule, pd.claimed, pd.lower, pd.track));
+                    }
+                }
+            } else {
+                pd.last = t;
+            }
+        }
         let Some(closed) = agg.push(t) else { continue };
         if paper.open.is_some_and(|o| closed.slot >= o.expiry_slot) {
             if let (Some(st), Some((rule, claimed, lower, track))) = (paper.settle_at(closed.close), open.take()) {
@@ -95,14 +143,36 @@ fn replay_one(s: &Settings, pair: &str, ticks: &[Tick], tf: i64, level: Frequenc
                         Outcome::Tie => 0.0,
                     },
                     holdout: st.trade.expiry_slot * tf >= cut,
+                    wait_ms: st.trade.wait_ms,
+                    bounced: st.trade.bounced,
                 });
             }
         }
         let sig = engine.on_close(&closed);
         if let (Some(side), Some(best)) = (sig.side, sig.best) {
-            if paper.open.is_none() && paper.open(side, t.price, agg.slot(t.ts_ms)) {
-                let (verb, base) = expert_name(best.expert);
-                open = Some((format!("{verb} {base}"), best.rate, best.lower, sig.track.rate));
+            let (verb, base) = expert_name(best.expert);
+            let rule = format!("{verb} {base}");
+            if paper.open.is_some() || pending.is_some() {
+                continue;
+            }
+            match wait {
+                Some(w) => {
+                    pending = Some(Pending {
+                        side,
+                        rule,
+                        claimed: best.rate,
+                        lower: best.lower,
+                        track: sig.track.rate,
+                        from: t,
+                        last: t,
+                        until_ts: t.ts_ms - t.ts_ms.rem_euclid(tf) + w,
+                    })
+                }
+                None => {
+                    if paper.open(side, t.price, agg.slot(t.ts_ms)) {
+                        open = Some((rule, best.rate, best.lower, sig.track.rate));
+                    }
+                }
             }
         }
     }
@@ -123,11 +193,11 @@ pub fn run(s: &Settings, files: &[(String, Vec<Tick>)]) -> Vec<TradeRow> {
 }
 
 pub fn write_csv(rows: &[TradeRow], w: &mut impl Write) -> io::Result<()> {
-    writeln!(w, "pair,tf,level,time,side,rule,claimed,lower,track,step,outcome,pnl,flat,holdout")?;
+    writeln!(w, "pair,tf,level,time,side,rule,claimed,lower,track,step,outcome,pnl,flat,holdout,wait,bounced")?;
     for r in rows {
         writeln!(
             w,
-            "{},{},{},{},{},{},{:.4},{:.4},{:.4},{},{},{:.2},{:.4},{}",
+            "{},{},{},{},{},{},{:.4},{:.4},{:.4},{},{},{:.2},{:.4},{},{},{}",
             r.pair,
             r.tf / 1000,
             r.level.name(),
@@ -146,6 +216,8 @@ pub fn write_csv(rows: &[TradeRow], w: &mut impl Write) -> io::Result<()> {
             r.pnl,
             r.flat,
             r.holdout as u8,
+            r.wait_ms,
+            r.bounced as u8,
         )?;
     }
     Ok(())
@@ -241,9 +313,13 @@ pub fn report(s: &Settings, pairs: usize, rows: &[TradeRow], w: &mut impl Write)
         by_config.entry((r.tf, r.level.name())).or_default().push(r);
     }
     let cal = s.calibration.as_ref().map_or("no calibration (break-even is the bar)".to_owned(), |c| format!("calibrated bars from {} runs × {} candles", c.runs, c.candles));
+    let bounce = match s.bounce {
+        Some((w, place)) => format!(", bounce entry (wait {}, {} on a miss)", if w < 0 { "the entry window".to_owned() } else { format!("{w} ms") }, if place { "place" } else { "skip" }),
+        None => String::new(),
+    };
     writeln!(
         w,
-        "replay --all: {pairs} pairs ({} with trades), {} configurations (timeframe × level), payout {:.0}%, stake {:.2}, multiplier ×{} up to {} steps, split proof {}, {}, holdout = last {:.0}% of each pair's time",
+        "replay --all: {pairs} pairs ({} with trades), {} configurations (timeframe × level), payout {:.0}%, stake {:.2}, multiplier ×{} up to {} steps, split proof {}, {}{bounce}, holdout = last {:.0}% of each pair's time",
         rows.iter().map(|r| r.pair.as_str()).collect::<std::collections::BTreeSet<_>>().len(),
         s.tfs.len() * s.levels.len(),
         s.payout * 100.0,
@@ -280,7 +356,9 @@ pub fn report(s: &Settings, pairs: usize, rows: &[TradeRow], w: &mut impl Write)
             dd = dd.max(peak - eq);
         }
         let candles_note = if all.n < 300 { "  (under 300 trades: mostly noise)" } else { "" };
-        writeln!(w, "{} {:<9} {}{candles_note}", tf_label(*tf), level, line("all", &all))?;
+        let bounced = trades.iter().filter(|r| r.bounced).count();
+        let bounce_note = if s.bounce.is_some() { format!("  ({bounced} entered on a bounce)") } else { String::new() };
+        writeln!(w, "{} {:<9} {}{candles_note}{bounce_note}", tf_label(*tf), level, line("all", &all))?;
         writeln!(w, "{:<13} {}", "", line(&format!("first {:.0}%", (1.0 - s.holdout) * 100.0), &inside))?;
         writeln!(w, "{:<13} {}", "", line(&format!("holdout {:.0}%", s.holdout * 100.0), &out))?;
         writeln!(
@@ -361,6 +439,7 @@ mod tests {
             params: Params::default(),
             calibration: None,
             seed: 1,
+            bounce: None,
         }
     }
 
@@ -385,7 +464,39 @@ mod tests {
         assert_eq!(rep1, rep2);
         let text = String::from_utf8(rep1).unwrap();
         assert!(text.contains("100.0% won") && text.contains("2 configurations tried") && text.contains("better than luck"), "{text}");
-        assert!(String::from_utf8(csv1).unwrap().starts_with("pair,tf,level,time,side,rule,claimed,lower,track,step,outcome,pnl,flat,holdout\nA,1,careful,"));
+        assert!(String::from_utf8(csv1).unwrap().starts_with("pair,tf,level,time,side,rule,claimed,lower,track,step,outcome,pnl,flat,holdout,wait,bounced\nA,1,careful,"));
+    }
+
+    #[test]
+    fn bounce_entry_waits_for_a_tick_against_the_trade() {
+        // Alternating one-second candles with a tick in the middle that first goes with, then against the fade.
+        let start = 1_700_000_000i64;
+        let ticks: Vec<Tick> = (0..1200)
+            .flat_map(|k| {
+                let close = if k % 2 == 0 { 1.0852 } else { 1.0848 };
+                [
+                    Tick { ts_ms: (start + k) * 1000, price: 1.085 },
+                    Tick { ts_ms: (start + k) * 1000 + 300, price: if k % 2 == 0 { 1.0849 } else { 1.0851 } },
+                    Tick { ts_ms: (start + k) * 1000 + 600, price: close },
+                ]
+            })
+            .collect();
+        let files = vec![("A".to_owned(), ticks)];
+        let mut s = settings();
+        s.levels = vec![Frequency::Careful];
+        let plain = run(&s, &files);
+        s.bounce = Some((-1, false));
+        let bounced = run(&s, &files);
+        assert!(plain.len() > 400 && !plain.iter().any(|r| r.bounced));
+        assert!(bounced.len() > 400, "{}", bounced.len());
+        assert!(bounced.iter().all(|r| r.bounced && r.wait_ms > 0 && r.wait_ms < 1000), "{:?}", bounced.first());
+        // Skipping on a miss: with no tick against it, nothing trades.
+        let flat: Vec<Tick> = (0..1200).flat_map(|k| [Tick { ts_ms: (start + k) * 1000, price: 1.085 }, Tick { ts_ms: (start + k) * 1000 + 500, price: if k % 2 == 0 { 1.0852 } else { 1.0848 } }]).collect();
+        let files = vec![("B".to_owned(), flat)];
+        let skipped = run(&s, &files);
+        s.bounce = Some((-1, true));
+        let placed = run(&s, &files);
+        assert!(skipped.is_empty() && placed.len() > 200 && placed.iter().all(|r| !r.bounced && r.wait_ms == 500), "{} {}", skipped.len(), placed.len());
     }
 
     #[test]

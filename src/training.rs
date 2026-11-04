@@ -34,6 +34,8 @@ pub struct Saved {
     pub halves: Option<[[Record; EXPERTS]; 2]>,
     /// The calibration panel; `None` in v1 training.
     pub buckets: Option<Buckets>,
+    /// Candles that closed where they opened.
+    pub ties: u32,
 }
 
 /// One pair's rules on one timeframe.
@@ -78,6 +80,7 @@ impl Learner {
         if let Some(s) = self.pending.take() {
             if s.candles >= self.engine.candles() {
                 self.engine.restore(s.records, s.candles, s.track, s.halves, s.buckets);
+                self.engine.set_ties(s.ties);
             }
         }
     }
@@ -95,7 +98,13 @@ impl Learner {
             track: Some(self.engine.track_record()),
             halves: Some(*self.engine.halves()),
             buckets: Some(*self.engine.buckets()),
+            ties: self.engine.ties(),
         })
+    }
+
+    /// Candles that closed where they opened, counting saved training not merged in yet.
+    pub fn ties(&self) -> u32 {
+        self.pending.map_or(self.engine.ties(), |s| if s.candles >= self.engine.candles() { s.ties } else { self.engine.ties() })
     }
 
     pub fn candles(&self) -> u64 {
@@ -160,7 +169,7 @@ pub fn save(path: &Path, store: &Store) -> io::Result<()> {
         write!(w, "\t{}", fields(&[track]))?;
         let b = s.buckets.unwrap_or_default();
         let all: Vec<Record> = b.claimed.iter().chain(&b.track).copied().collect();
-        write!(w, "\t{}", fields(&all))?;
+        write!(w, "\t{}\t{}", fields(&all), s.ties)?;
         writeln!(w)?;
     }
     w.flush()?;
@@ -182,8 +191,8 @@ fn fields(records: &[Record]) -> String {
         .join(" ")
 }
 
-/// v2: `asset  period_ms  slot  candles  (whole half-a half-b) × EXPERTS  track  buckets`,
-/// tab-separated, each record `w n wins total`. The buckets field is optional.
+/// v2: `asset  period_ms  slot  candles  (whole half-a half-b) × EXPERTS  track  buckets  ties`,
+/// tab-separated, each record `w n wins total`. The buckets and ties fields are optional.
 fn parse(line: &str) -> Option<((String, i64), Saved)> {
     let mut f = line.split('\t');
     let asset = f.next().filter(|a| !a.is_empty())?.to_owned();
@@ -209,7 +218,11 @@ fn parse(line: &str) -> Option<((String, i64), Saved)> {
         }
         None => None,
     };
-    let saved = Saved { slot, candles, records, track: Some(track), halves: Some(halves), buckets };
+    let ties = match f.next() {
+        Some(field) => field.trim().parse().ok()?,
+        None => 0,
+    };
+    let saved = Saved { slot, candles, records, track: Some(track), halves: Some(halves), buckets, ties };
     f.next().is_none().then_some(((asset, period_ms), saved))
 }
 
@@ -229,7 +242,7 @@ fn parse_v1(line: &str) -> Option<((String, i64), Saved)> {
         Some(field) => Some(parse_records(field, 1)?[0]),
         None => None,
     };
-    let saved = Saved { slot, candles, records, track, halves: None, buckets: None };
+    let saved = Saved { slot, candles, records, track, halves: None, buckets: None, ties: 0 };
     f.next().is_none().then_some(((asset, period_ms), saved))
 }
 

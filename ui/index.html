@@ -325,6 +325,17 @@
         </select>
         <span>Auto pairs</span>
         <button class="btn ghost" id="autoPairsBtn" type="button">All pairs</button>
+        <span title="When several pairs signal in the same candle">Auto picks</span>
+        <select id="setAutoPick">
+          <option value="payout">Highest payout first</option>
+          <option value="first">First pair to signal</option>
+        </select>
+        <span title="Bounce entry: after a signal, wait inside the entry window for the first tick against the trade's direction and enter there. An experiment for real-market pairs, whose next tick reverses 61–66% of the time.">Entry</span>
+        <select id="setBounce">
+          <option value="0|skip">At the candle close</option>
+          <option value="-1|skip">Bounce: tick against the trade, else skip</option>
+          <option value="-1|place">Bounce: tick against the trade, else enter at the window's end</option>
+        </select>
         <div class="grp">Running</div>
         <span>Sleep</span>
         <select id="setAwake">
@@ -906,6 +917,7 @@ function renderAccount() {
     $('stakeLbl').textContent = chainMode ? `% of balance per chain (base ${s2.baseAmount.toFixed(2)}, full chain ${(s2.baseAmount * s2.chainMult).toFixed(2)})`
       : pctMode ? `% of balance (${s2.baseAmount.toFixed(2)} now)` : 'Amount per trade';
     keep('setChainMin', String(Math.round(s2.chainMinPayout * 100))); keep('setChainPair', s2.chainPair);
+    keep('setAutoPick', s2.autoPick); keep('setBounce', s2.bounceWaitMs ? `-1|${s2.bounceMiss}` : '0|skip');
     keep('setDailyLimit', String(s2.dailyLossLimit)); keep('setChainLimit', String(s2.chainLossLimit));
     $('dayNote').textContent = (s2.dailyLossLimit > 0 || s2.chainLossLimit > 0)
       ? `Today: ${fmtMoney(s2.dayPnl)} on paper, ${s2.dayChainsLost} full chain${s2.dayChainsLost === 1 ? '' : 's'} lost. ` +
@@ -1033,6 +1045,11 @@ $('setStakeUnit').addEventListener('change', e => {
 });
 $('setChainMin').addEventListener('change', e => setting('chainMinPayout', Number(e.target.value) / 100));
 $('setChainPair').addEventListener('change', e => setting('chainPair', e.target.value));
+$('setAutoPick').addEventListener('change', e => setting('autoPick', e.target.value));
+$('setBounce').addEventListener('change', e => {
+  const [ms, miss] = e.target.value.split('|');
+  fetch('/api/settings', { method: 'POST', body: new URLSearchParams({ bounceWaitMs: ms, bounceMiss: miss }) }).catch(() => {});
+});
 $('setDailyLimit').addEventListener('change', e => { const v = Number(e.target.value); if (v >= 0) setting('dailyLossLimit', v); });
 $('setChainLimit').addEventListener('change', e => { const v = Number(e.target.value); if (v >= 0 && Number.isInteger(v)) setting('chainLossLimit', v); });
 const REAL_CONFIRMATION = 'I accept the risk of losing real money';
@@ -1216,12 +1233,15 @@ function renderTraining() {
       const proven = min <= 0 ? rulesOk : !!t && t.n >= min && t.lower > trackNeed;
       const q = proven && (p ?? 0) >= minPayout() - 1e-9;
       if (q && streaming(a)) ready++;
-      const title = !r.best ? 'still learning'
-        : `Bot's own picks: ${t && t.n >= 0.5 ? `${pct(t.rate)} recent, proven ≥ ${pct(t.lower)} over ${t.total} picks` : 'none yet'} vs the bar ${pct(trackNeed)} (break-even ${pct(beA)}).\nBest rule: ${r.best.rule}, ${pct(r.best.rate)} recent, lower bound ${pct(r.best.lower)} (n ${Math.round(r.best.n)}) vs the bar ${pct(need)}.`;
+      const ties = r.candles ? `\nTies (closed where they opened, refunded and not scored): ${pct(r.ties / r.candles)} of ${r.candles} candles${r.ties / r.candles > 0.03 ? ', as on real-market pairs' : ''}.` : '';
+      const title = (!r.best ? 'still learning'
+        : `Bot's own picks: ${t && t.n >= 0.5 ? `${pct(t.rate)} recent, proven ≥ ${pct(t.lower)} over ${t.total} picks` : 'none yet'} vs the bar ${pct(trackNeed)} (break-even ${pct(beA)}).\nBest rule: ${r.best.rule}, ${pct(r.best.rate)} recent, lower bound ${pct(r.best.lower)} (n ${Math.round(r.best.n)}) vs the bar ${pct(need)}.`) + ties;
       const shown = !r.best ? 'learning' : t && t.n >= min ? pct(t.lower) : `proving ${Math.floor(t ? t.n : 0)}/${min}`;
       return `<td class="r num tcell${q ? ' q' : rulesOk ? ' c' : ''}${a === S.asset && tf === S.tf ? ' sel' : ''}" data-asset="${esc(a)}" data-tf="${tf}" title="${esc(title)}">${fmtN(r.candles)}<span class="muted"> · ${shown}</span></td>`;
     }).join('');
-    const tag = isDemo(a) ? ' <span class="muted">simulated, not saved</span>' : streaming(a) ? '' : ' <span class="muted">no live prices</span>';
+    const rows1m = byAsset.get(a)[60], tieRate = rows1m && rows1m.candles ? rows1m.ties / rows1m.candles : 0;
+    const tieTag = tieRate > 0.03 ? ` <span class="muted" title="Candles that closed where they opened on 1m: refunded on Pocket Option, not scored here">ties ${pct0(tieRate)}</span>` : '';
+    const tag = (isDemo(a) ? ' <span class="muted">simulated, not saved</span>' : streaming(a) ? '' : ' <span class="muted">no live prices</span>') + tieTag;
     return `<tr><td>${esc(pairName(a))}${tag}</td><td class="r num">${p != null ? pct0(p) : '—'}</td>${cells}</tr>`;
   }).join('');
   $('nTraining').textContent = ready || '';

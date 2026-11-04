@@ -43,8 +43,95 @@ const CALIBRATION_FIRST_CHECK_SECS: u64 = 120;
 /// comes later than this (prices stalled) is skipped: Pocket Option would
 /// time a whole expiry from the late entry while the paper trade got the rest
 /// of the candle, so the two would be different trades.
-fn entry_window_ms(period_ms: i64) -> i64 {
+pub fn entry_window_ms(period_ms: i64) -> i64 {
     (period_ms / 10).clamp(1_000, 5_000)
+}
+
+/// How long auto mode waits for the other pairs' candles to close before it
+/// picks the highest-paying signal. Pocket Option sends every pair's ticks in
+/// the same frames, so the closes of one candle arrive within a fraction of a second.
+const AUTO_PICK_GRACE_MS: u64 = 400;
+
+/// In auto mode, which of the pairs that signal in the same candle gets the trade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoPick {
+    /// The highest-paying one, after a short wait for the other pairs' closes.
+    Payout,
+    /// The first whose candle closes.
+    First,
+}
+
+impl AutoPick {
+    pub fn name(self) -> &'static str {
+        match self {
+            AutoPick::Payout => "payout",
+            AutoPick::First => "first",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "payout" => Some(AutoPick::Payout),
+            "first" => Some(AutoPick::First),
+            _ => None,
+        }
+    }
+}
+
+/// With a bounce entry, what happens when no tick against the trade comes in time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BounceMiss {
+    Skip,
+    /// Enter at the end of the wait anyway.
+    Place,
+}
+
+impl BounceMiss {
+    pub fn name(self) -> &'static str {
+        match self {
+            BounceMiss::Skip => "skip",
+            BounceMiss::Place => "place",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "skip" => Some(BounceMiss::Skip),
+            "place" => Some(BounceMiss::Place),
+            _ => None,
+        }
+    }
+}
+
+/// A signal waiting the grace period for the other pairs that close in the same candle.
+#[derive(Clone, Copy)]
+struct Candidate {
+    id: AssetId,
+    period_ms: i64,
+    side: Side,
+    best: Option<Pick>,
+    slot: i64,
+    payout: f64,
+    /// Its candle and decision, logged once the pick is made so the row says whether it traded.
+    candle: Candle,
+    sig: Signal,
+    log: bool,
+}
+
+/// A signal waiting for a tick against its direction before it enters.
+#[derive(Clone, Copy)]
+struct Bounce {
+    id: AssetId,
+    period_ms: i64,
+    side: Side,
+    best: Option<Pick>,
+    slot: i64,
+    /// The tick that closed the signal's candle.
+    from: Tick,
+    last_price: f64,
+    /// Deadline on the feed clock, and on this computer's for when no tick comes.
+    until_ts: i64,
+    until: Instant,
 }
 
 fn late_entry(ts_ms: i64, period_ms: i64) -> bool {
@@ -285,6 +372,14 @@ pub struct Session {
     last_calibration_check: Instant,
     /// For sending results from background work (calibration) back to this thread.
     pub tx: Option<SyncSender<Input>>,
+    auto_pick: AutoPick,
+    /// Signals of the current candle waiting for the grace period, highest payout first.
+    candidates: Vec<Candidate>,
+    candidates_until: Option<Instant>,
+    /// Bounce entry: 0 off, -1 the entry window, else the longest wait in ms.
+    bounce_wait_ms: i64,
+    bounce_miss: BounceMiss,
+    bounce: Option<Bounce>,
 }
 
 impl Session {
@@ -414,6 +509,12 @@ impl Session {
             calibrating: false,
             last_calibration_check: Instant::now() - Duration::from_secs(CALIBRATION_CHECK_SECS - CALIBRATION_FIRST_CHECK_SECS),
             tx: None,
+            auto_pick: cfg.auto_pick,
+            candidates: Vec::new(),
+            candidates_until: None,
+            bounce_wait_ms: cfg.bounce_wait_ms,
+            bounce_miss: cfg.bounce_miss,
+            bounce: None,
         })
     }
 
@@ -502,17 +603,31 @@ impl Session {
         self.set_awake(self.cfg.awake);
         let mut done = 0;
         loop {
-            let input = match rx.recv_timeout(Duration::from_secs(1)) {
+            let now = Instant::now();
+            let wait = [self.candidates_until, self.bounce.map(|b| b.until)]
+                .into_iter()
+                .flatten()
+                .map(|u| u.saturating_duration_since(now))
+                .fold(Duration::from_secs(1), Duration::min);
+            let input = match rx.recv_timeout(wait) {
                 Ok(input) => input,
-                // Nothing arrived for a second: held trades still settle, stalled ones are dropped, logs flush.
+                // Nothing arrived: pending picks and bounces time out, held trades still settle,
+                // stalled ones are dropped, logs flush.
                 Err(RecvTimeoutError::Timeout) => {
-                    self.housekeeping()?;
+                    self.flush_candidates(false);
+                    self.bounce_timeout();
+                    if self.last_housekeeping.elapsed().as_millis() >= 1000 {
+                        self.housekeeping()?;
+                    }
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             match input {
-                Input::Tick(id, t) => self.on_input_tick(id, t)?,
+                Input::Tick(id, t) => {
+                    self.on_input_tick(id, t)?;
+                    self.flush_candidates(false);
+                }
                 Input::Backfill { asset, ticks, save } => self.backfill(asset, ticks, save)?,
                 Input::Select { asset, period_ms } => self.select(asset, period_ms)?,
                 Input::Payouts(list) => {
@@ -577,6 +692,18 @@ impl Session {
                     }
                     if let Some(n) = change.chain_loss_limit {
                         self.chain_loss_limit = n;
+                    }
+                    if let Some(pick) = change.auto_pick {
+                        self.auto_pick = pick;
+                    }
+                    if let Some(ms) = change.bounce_wait_ms {
+                        self.bounce_wait_ms = ms;
+                        if ms == 0 {
+                            self.bounce = None;
+                        }
+                    }
+                    if let Some(miss) = change.bounce_miss {
+                        self.bounce_miss = miss;
                     }
                     if let Some(limit) = change.loss_limit {
                         self.loss_limit = limit;
@@ -777,6 +904,7 @@ impl Session {
                         proven,
                         need,
                         track_need,
+                        ties: l.ties(),
                     }
                 })
             })
@@ -809,6 +937,11 @@ impl Session {
             return Ok(());
         }
         self.maybe_auto_select(id)?;
+        // A bounce entry waiting on this pair is decided by the tick before the tick is decided on,
+        // so a wait that ends with a new candle is over before that candle's signal.
+        if self.bounce.is_some_and(|b| b.id == id) {
+            self.check_bounce(t);
+        }
         if self.active == Some(id) {
             self.on_tick(t)?;
         }
@@ -874,6 +1007,11 @@ impl Session {
         }
 
         let mut opened = false;
+        let mut offered = false;
+        let held = self.held_run() == Some((id, period_ms));
+        let log = self.live
+            && traded_tf
+            && if selected { self.auto } else { (self.auto && self.auto_allows(id) && self.same_kind(id)) || sig.side.is_some() || sig.best.is_some() || held };
         if self.auto && !self.paused && traded_tf {
             if self.mirrored.is_some() {
                 self.result_overdue();
@@ -881,13 +1019,21 @@ impl Session {
             if let Some(side) = sig.side {
                 if self.auto_may_trade(id, period_ms) && !(self.live && late_entry(t.ts_ms, period_ms)) {
                     if self.live && self.awaiting_result() {
-                        // The first pair to signal in a candle gets it, as when nothing is waited for.
+                        // The first pair to signal in a candle gets it, or the highest paying when picking by payout.
                         let slot = t.ts_ms.div_euclid(period_ms);
-                        if self.deferred.is_none_or(|d| d.slot != slot) {
+                        let payout = |id: AssetId| self.payout_of(id).map_or(0.0, |(p, _)| p);
+                        let better = self.auto_pick == AutoPick::Payout && self.deferred.is_some_and(|d| d.slot == slot && payout(id) > payout(d.id));
+                        if self.deferred.is_none_or(|d| d.slot != slot) || better {
                             self.deferred = Some(Deferred { id, period_ms, side, best: sig.best, slot });
                         }
-                    } else if self.paper.open.is_none() {
-                        opened = self.open_on(id, period_ms, side, sig.best, t);
+                    } else if self.paper.open.is_none() && self.bounce.is_none() {
+                        if self.auto_pick == AutoPick::Payout && self.live {
+                            let payout = self.payout_of(id).map_or(0.0, |(p, _)| p);
+                            self.offer(Candidate { id, period_ms, side, best: sig.best, slot: t.ts_ms.div_euclid(period_ms), payout, candle: *closed, sig: *sig, log });
+                            offered = true;
+                        } else {
+                            opened = self.enter(id, period_ms, side, sig.best, t);
+                        }
                     }
                 }
             }
@@ -896,34 +1042,31 @@ impl Session {
         // The decision log: the pair on screen logs through `on_tick`, except in
         // auto mode, where this is where its trades are decided. Other pairs on
         // the traded timeframe log every candle while auto mode may trade them,
-        // and otherwise the candles with something to review.
-        if self.live && traded_tf {
-            let held = self.held_run() == Some((id, period_ms));
-            let log = if selected {
-                self.auto
-            } else {
-                (self.auto && self.auto_allows(id) && self.same_kind(id)) || sig.side.is_some() || sig.best.is_some() || held
-            };
-            if log {
-                let buckets = self.series[id as usize]
-                    .learners
-                    .iter()
-                    .find(|l| l.agg.period_ms() == period_ms)
-                    .map_or_else(crate::strategy::Buckets::default, |l| *l.engine.buckets());
-                if let Some(ui) = &self.ui {
-                    ui.send(Event::BackgroundClosed {
-                        asset: self.series[id as usize].name.clone(),
-                        period_ms,
-                        candle: *closed,
-                        sig: *sig,
-                        entry: opened.then_some(t.price),
-                        ns: if selected { self.last_close_ns } else { 0 },
-                        buckets,
-                    });
-                }
-            }
+        // and otherwise the candles with something to review. A candidate's row
+        // waits for the pick, so it can say whether it traded.
+        if log && !offered {
+            self.log_background(id, period_ms, closed, sig, opened.then_some(t.price), selected);
         }
         Ok(())
+    }
+
+    /// Writes a candle row for a pair other than the one `on_tick` logs.
+    fn log_background(&self, id: AssetId, period_ms: i64, closed: &Candle, sig: &Signal, entry: Option<f64>, selected: bool) {
+        let Some(ui) = &self.ui else { return };
+        let buckets = self.series[id as usize]
+            .learners
+            .iter()
+            .find(|l| l.agg.period_ms() == period_ms)
+            .map_or_else(crate::strategy::Buckets::default, |l| *l.engine.buckets());
+        ui.send(Event::BackgroundClosed {
+            asset: self.series[id as usize].name.clone(),
+            period_ms,
+            candle: *closed,
+            sig: *sig,
+            entry,
+            ns: if selected { self.last_close_ns } else { 0 },
+            buckets,
+        });
     }
 
     /// Whether the pair is the same kind as the one on screen: a live feed, or a simulated demo pair.
@@ -940,13 +1083,132 @@ impl Session {
         self.auto_allows(id) && self.held_run().is_none_or(|run| run == (id, period_ms)) && self.same_kind(id) && self.tradeable(id)
     }
 
+    /// Opens a trade now, or holds it for a bounce entry when that is on.
+    fn enter(&mut self, id: AssetId, period_ms: i64, side: Side, best: Option<Pick>, t: Tick) -> bool {
+        if self.bounce_wait_ms == 0 || !self.live {
+            return self.open_on(id, period_ms, side, best, t, 0, false);
+        }
+        let window = entry_window_ms(period_ms);
+        let wait = if self.bounce_wait_ms < 0 { window } else { self.bounce_wait_ms.min(window) };
+        let into = t.ts_ms.rem_euclid(period_ms);
+        self.bounce = Some(Bounce {
+            id,
+            period_ms,
+            side,
+            best,
+            slot: t.ts_ms.div_euclid(period_ms),
+            from: t,
+            last_price: t.price,
+            until_ts: t.ts_ms - into + wait,
+            until: Instant::now() + Duration::from_millis((wait - into).max(0) as u64),
+        });
+        false
+    }
+
+    /// A tick of the pair a bounce entry is waiting on: against the trade, it enters here.
+    fn check_bounce(&mut self, t: Tick) {
+        let Some(b) = self.bounce else { return };
+        let against = match b.side {
+            Side::Call => t.price < b.last_price,
+            Side::Put => t.price > b.last_price,
+        };
+        // The wait ends first: a tick after the deadline can't be the entry, however it moves.
+        if t.ts_ms >= b.until_ts {
+            self.bounce_missed(Some(t));
+        } else if against {
+            self.bounce = None;
+            self.open_on(b.id, b.period_ms, b.side, b.best, t, t.ts_ms - b.from.ts_ms, true);
+        } else if let Some(b) = &mut self.bounce {
+            b.last_price = t.price;
+        }
+    }
+
+    /// The wait ran out on this computer's clock without a tick deciding it.
+    fn bounce_timeout(&mut self) {
+        if self.bounce.is_some_and(|b| Instant::now() >= b.until) {
+            self.bounce_missed(None);
+        }
+    }
+
+    /// No tick against the trade came in time: skip it, or enter at the end of
+    /// the wait, on the tick that ended it or the last one before it, inside
+    /// the signal's candle.
+    fn bounce_missed(&mut self, t: Option<Tick>) {
+        let Some(b) = self.bounce.take() else { return };
+        if self.bounce_miss == BounceMiss::Place {
+            let last = self.series.get(b.id as usize).and_then(|s| s.ticks.back().copied());
+            let at = [t, last].into_iter().flatten().find(|t| t.ts_ms.div_euclid(b.period_ms) == b.slot && !late_entry(t.ts_ms, b.period_ms));
+            if let Some(t) = at {
+                self.open_on(b.id, b.period_ms, b.side, b.best, t, t.ts_ms - b.from.ts_ms, false);
+                return;
+            }
+        }
+        self.push_status();
+    }
+
+    /// Keeps a signal for the grace period, so the highest-paying of the pairs closing
+    /// in the same candle gets the trade.
+    fn offer(&mut self, c: Candidate) {
+        if self.candidates.first().is_some_and(|f| f.slot != c.slot || f.period_ms != c.period_ms) {
+            self.candidates.clear();
+            self.candidates_until = None;
+        }
+        if self.candidates.iter().any(|x| x.id == c.id) {
+            return;
+        }
+        self.candidates.push(c);
+        if self.candidates_until.is_none() {
+            self.candidates_until = Some(Instant::now() + Duration::from_millis(AUTO_PICK_GRACE_MS));
+        }
+    }
+
+    /// Once the grace period is over (or `now`), trades the best candidate if it still may.
+    fn flush_candidates(&mut self, now: bool) {
+        let Some(until) = self.candidates_until else { return };
+        if !now && Instant::now() < until {
+            return;
+        }
+        self.candidates_until = None;
+        let candidates = std::mem::take(&mut self.candidates);
+        let Some(c) = candidates.iter().copied().max_by(|a, b| a.payout.total_cmp(&b.payout)) else { return };
+        let mut entry = None;
+        if let Some(t) = self.series.get(c.id as usize).and_then(|s| s.ticks.back().copied()) {
+            let may = self.auto
+                && !self.paused
+                && self.paper.open.is_none()
+                && self.bounce.is_none()
+                && c.period_ms == self.learner.agg.period_ms()
+                && self.auto_may_trade(c.id, c.period_ms)
+                && t.ts_ms.div_euclid(c.period_ms) == c.slot
+                && !late_entry(t.ts_ms, c.period_ms);
+            if may && self.awaiting_result() {
+                self.deferred = Some(Deferred { id: c.id, period_ms: c.period_ms, side: c.side, best: c.best, slot: c.slot });
+            } else if may && self.enter(c.id, c.period_ms, c.side, c.best, t) {
+                entry = Some(t.price);
+            }
+        }
+        for x in &candidates {
+            if x.log {
+                let selected = self.active == Some(x.id);
+                self.log_background(x.id, x.period_ms, &x.candle, &x.sig, entry.filter(|_| x.id == c.id), selected);
+            }
+        }
+    }
+
     /// Opens a paper trade on `id` at its own payout, mirrors it to Pocket
-    /// Option when that's on, and shows it.
-    fn open_on(&mut self, id: AssetId, period_ms: i64, side: Side, best: Option<Pick>, t: Tick) -> bool {
+    /// Option when that's on, and shows it. `wait_ms` is how long after the
+    /// candle close it enters, and `bounced` whether on a tick against it.
+    fn open_on(&mut self, id: AssetId, period_ms: i64, side: Side, best: Option<Pick>, t: Tick, wait_ms: i64, bounced: bool) -> bool {
         let Some((payout, _)) = self.payout_of(id) else { return false };
         self.paper.payout = payout;
         let opened = self.paper.open(side, t.price, t.ts_ms.div_euclid(period_ms));
         self.paper.payout = self.payout_or_default();
+        if let Some(tr) = &mut self.paper.open {
+            if opened {
+                tr.wait_ms = wait_ms;
+                tr.bounced = bounced;
+            }
+        }
         let Some(trade) = self.paper.open.filter(|_| opened) else { return false };
         self.trade_on = Some((id, period_ms));
         self.open_pick = best;
@@ -1062,8 +1324,8 @@ impl Session {
         let Some(t) = self.series.get(d.id as usize).and_then(|s| s.ticks.back().copied()) else { return };
         let fresh = t.ts_ms.div_euclid(d.period_ms) == d.slot && !late_entry(t.ts_ms, d.period_ms);
         let allowed = if self.auto { self.auto_may_trade(d.id, d.period_ms) } else { self.active == Some(d.id) && self.can_trade() };
-        if fresh && allowed && !self.paused && self.paper.open.is_none() && d.period_ms == self.learner.agg.period_ms() {
-            self.open_on(d.id, d.period_ms, d.side, d.best, t);
+        if fresh && allowed && !self.paused && self.paper.open.is_none() && self.bounce.is_none() && d.period_ms == self.learner.agg.period_ms() {
+            self.enter(d.id, d.period_ms, d.side, d.best, t);
         }
     }
 
@@ -1294,6 +1556,8 @@ impl Session {
             expiry_secs: period_ms / 1000,
             payout: trade.payout,
             time_ms,
+            wait_ms: trade.wait_ms,
+            bounced: trade.bounced,
         });
     }
 
@@ -1540,6 +1804,9 @@ impl Session {
                 day_pnl: self.day_pnl,
                 day_chains_lost: self.day_chains_lost,
                 daily_stop: self.daily_stop,
+                auto_pick: self.auto_pick,
+                bounce_wait_ms: self.bounce_wait_ms,
+                bounce_miss: self.bounce_miss,
                 payout: known.map(|(p, _)| p),
                 open: known.is_some_and(|(_, open)| open),
                 can_trade: self.can_trade(),
@@ -1658,6 +1925,9 @@ impl Session {
 
     /// Keeps what the engine has learned, starts a fresh account and stats.
     fn reset_account(&mut self) {
+        self.candidates.clear();
+        self.candidates_until = None;
+        self.bounce = None;
         self.paper = self.new_paper();
         self.close_lat = Histogram::default();
         self.tick_lat = Histogram::default();
@@ -1689,7 +1959,12 @@ impl Session {
             let allowed = !self.live || (self.can_trade() && !self.paused);
             let late = self.live && late_entry(tick.ts_ms, period_ms);
             let waiting = !auto && self.live && sig.side.is_some() && self.awaiting_result();
-            let opened = !auto && allowed && !late && !waiting && sig.side.is_some_and(|side| self.paper.open(side, tick.price, new_slot));
+            // With a bounce entry on, the trade waits for a tick against it instead of opening here.
+            let bouncing = self.live && self.bounce_wait_ms != 0 && !auto && allowed && !late && !waiting && self.paper.open.is_none() && self.bounce.is_none();
+            if let (true, Some(side), Some(id)) = (bouncing, sig.side, self.active) {
+                self.enter(id, period_ms, side, sig.best, tick);
+            }
+            let opened = !bouncing && !auto && allowed && !late && !waiting && sig.side.is_some_and(|side| self.paper.open(side, tick.price, new_slot));
             if let (true, true, false, Some(side), Some(id)) = (waiting, allowed, late, sig.side, self.active) {
                 self.deferred = Some(Deferred { id, period_ms, side, best: sig.best, slot: new_slot });
             }

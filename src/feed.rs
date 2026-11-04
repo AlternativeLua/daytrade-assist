@@ -73,6 +73,11 @@ pub struct SettingsChange {
     pub daily_loss_limit: Option<f64>,
     /// Full runs of losses in a day after which trading pauses until midnight; 0 turns it off.
     pub chain_loss_limit: Option<u32>,
+    /// In auto mode, which of the pairs that signal in the same candle gets the trade.
+    pub auto_pick: Option<crate::session::AutoPick>,
+    /// Bounce entry: wait up to this long for a tick against the trade; 0 turns it off, -1 means the entry window.
+    pub bounce_wait_ms: Option<i64>,
+    pub bounce_miss: Option<crate::session::BounceMiss>,
     pub mode: Option<TradeMode>,
     pub paused: Option<bool>,
     /// Real-money losses (in account currency) after which real trading switches itself off.

@@ -424,6 +424,8 @@ pub struct Engine {
     buckets: Buckets,
     /// Candles learned from, including ones learned in earlier sessions.
     candles: u64,
+    /// Candles that closed where they opened: refunded on Pocket Option and not scored.
+    ties: u32,
 }
 
 impl Engine {
@@ -447,6 +449,7 @@ impl Engine {
             pending_track_bucket: 0,
             buckets: Buckets::default(),
             candles: 0,
+            ties: 0,
         };
         e.update_thresholds();
         e
@@ -512,6 +515,15 @@ impl Engine {
 
     pub fn candles(&self) -> u64 {
         self.candles
+    }
+
+    /// Candles that closed where they opened, which are refunded and not scored.
+    pub fn ties(&self) -> u32 {
+        self.ties
+    }
+
+    pub fn set_ties(&mut self, ties: u32) {
+        self.ties = ties;
     }
 
     pub fn track_record(&self) -> Record {
@@ -585,6 +597,7 @@ impl Engine {
     pub fn on_close(&mut self, c: &Candle) -> Signal {
         self.candles += 1;
         let color = sign(c.close - c.open);
+        self.ties += (color == 0) as u32;
         if color != 0 {
             for i in 0..EXPERTS {
                 let vote = self.pending[i];

@@ -19,42 +19,82 @@ impl Drop for Running {
     }
 }
 
+/// A server started by hand (to be restarted later), killed when the test ends however it ends,
+/// so a failing test never leaves one listening on a port a later test may pick.
+struct Kill(Child);
+
+impl Drop for Kill {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A port of this test process's own: an ephemeral port handed back to the system can be
+/// handed to another test starting at the same time, whose server then fails to bind and
+/// whose requests reach the other test's server until that one exits.
 fn free_addr() -> String {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().to_string()
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    let base = 20_000 + (std::process::id() % 500) as u16 * 40;
+    loop {
+        let port = base + NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) % 40;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return format!("127.0.0.1:{port}");
+        }
+    }
+}
+
+/// Up to three tries, because with every test's server running at once a
+/// connection can be reset or time out on this machine without anything
+/// being wrong with the app; a dead server fails all three.
+fn retrying<T>(what: &str, mut f: impl FnMut() -> std::io::Result<T>) -> T {
+    let mut last = None;
+    for _ in 0..3 {
+        match f() {
+            Ok(v) => return v,
+            Err(e) => {
+                last = Some(e);
+                thread::sleep(Duration::from_millis(300));
+            }
+        }
+    }
+    panic!("{what}: {}", last.unwrap());
 }
 
 fn request(addr: &str, method: &str, path: &str, origin: Option<&str>, body: &str) -> String {
-    let mut s = TcpStream::connect(addr).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    let origin = origin.map_or(String::new(), |o| format!("Origin: {o}\r\n"));
-    write!(
-        s,
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{origin}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .unwrap();
-    let mut out = String::new();
-    s.read_to_string(&mut out).unwrap();
-    out
+    retrying(&format!("{method} {path}"), || {
+        let mut s = TcpStream::connect(addr)?;
+        s.set_read_timeout(Some(Duration::from_secs(20)))?;
+        let origin = origin.map_or(String::new(), |o| format!("Origin: {o}\r\n"));
+        write!(
+            s,
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{origin}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )?;
+        let mut out = String::new();
+        s.read_to_string(&mut out)?;
+        Ok(out)
+    })
 }
 
 /// The first server-sent event, which is always a full snapshot.
 fn snapshot(addr: &str) -> String {
-    let mut s = TcpStream::connect(addr).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    write!(s, "GET /events HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
-    let mut reader = BufReader::new(s);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).unwrap() == 0 {
-            return String::new();
+    retrying("GET /events", || {
+        let mut s = TcpStream::connect(addr)?;
+        s.set_read_timeout(Some(Duration::from_secs(20)))?;
+        write!(s, "GET /events HTTP/1.1\r\nHost: {addr}\r\n\r\n")?;
+        let mut reader = BufReader::new(s);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                return Ok(String::new());
+            }
+            if let Some(data) = line.strip_prefix("data: ") {
+                return Ok(data.to_owned());
+            }
         }
-        if let Some(data) = line.strip_prefix("data: ") {
-            return data.to_owned();
-        }
-    }
+    })
 }
 
 /// Every decision-log row written so far, across days.
@@ -146,7 +186,7 @@ fn batch_replay_is_byte_identical_between_runs() {
     assert!(text1.contains("replay --all: 2 pairs (2 with trades), 4 configurations") && text1.contains("1s careful") && text1.contains("holdout 30%"), "{text1}");
     assert!(text1.contains("4 configurations tried") && text1.contains("trade rows written to"), "{text1}");
     let csv = String::from_utf8_lossy(&csv1);
-    assert!(csv.starts_with("pair,tf,level,time,side,rule,claimed,lower,track,step,outcome,pnl,flat,holdout\n"));
+    assert!(csv.starts_with("pair,tf,level,time,side,rule,claimed,lower,track,step,outcome,pnl,flat,holdout,wait,bounced\n"));
     assert!(csv.lines().any(|l| l.starts_with("AAA_otc,1,careful,") && l.contains(",fade last-candle,") && l.contains(",WIN,")), "{csv}");
 }
 
@@ -329,7 +369,7 @@ fn training_is_saved_and_picked_up_next_time() {
     let ext = Some("chrome-extension://smoke-test");
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
 
-    let mut first = start(&dir);
+    let first = Kill(start(&dir));
     wait_for("the UI server", || TcpStream::connect(&addr).is_ok());
     let mut history = String::from("history\n");
     for i in 0..4 * 3600 {
@@ -341,8 +381,7 @@ fn training_is_saved_and_picked_up_next_time() {
     wait_for("training.txt", || {
         std::fs::read_to_string(&training).is_ok_and(|s| s.lines().filter(|l| l.starts_with("EURUSD_otc\t")).count() == 6)
     });
-    let _ = first.kill();
-    let _ = first.wait();
+    drop(first);
 
     // The tick logs are gone; the saved training alone has to carry over.
     std::fs::remove_dir_all(dir.join("ticks")).unwrap();
@@ -384,6 +423,7 @@ fn auto_mode_trades_another_pair() {
 
     // Both pairs alternate colour every one-second candle.
     let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 600;
+    let close = |k: i64| if k % 2 == 0 { 1.0852 } else { 1.0848 };
     let candle = |asset: &str, k: i64| {
         let close = if k % 2 == 0 { 1.0852 } else { 1.0848 };
         format!("{asset},{k}.0,1.08500\n{asset},{k}.5,{close:.5}\n")
@@ -403,13 +443,15 @@ fn auto_mode_trades_another_pair() {
     assert!(snapshot(&addr).contains(r#""awake":"system","awakeOk":"#));
 
     // Only GBP/USD ticks: auto mode trades it although EUR/USD is the pair on screen, staking 2% of 1000.
-    post("/ingest", ext, &format!("stream\n{}", candle("GBPUSD_otc", start + 590)));
+    // The order comes once the short wait for other pairs' closes is over.
+    post("/ingest", ext, &format!("stream\nGBPUSD_otc,{}.0,1.08500\n", start + 590));
     let orders = request(&addr, "GET", "/bridge/orders", ext, "");
     assert!(orders.starts_with("HTTP/1.1 200"), "{orders}");
     let line = orders.lines().last().unwrap().to_owned();
     let f: Vec<&str> = line.split(',').collect();
     assert_eq!((f[0], f[2], f[4], f[5], f[6]), ("order", "GBPUSD_otc", "20", "1", "demo"), "{line}");
     wait_for("the open auto trade", || snapshot(&addr).contains(r#""open":{"asset":"GBPUSD_otc","tf":1,"#));
+    post("/ingest", ext, &format!("stream\nGBPUSD_otc,{}.5,{:.5}\n", start + 590, close(start + 590)));
 
     // Its next candle settles it, recorded against GBP/USD at its own 90% payout.
     post("/ingest", ext, &format!("stream\n{}", candle("GBPUSD_otc", start + 591)));
@@ -829,7 +871,7 @@ fn calibrate_writes_the_bars_the_app_then_uses() {
             .unwrap()
     };
     let ext = Some("chrome-extension://smoke-test");
-    let mut first = start_app(&[]);
+    let first = Kill(start_app(&[]));
     wait_for("the UI server", || TcpStream::connect(&addr).is_ok());
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
     let mut history = String::from("history\n");
@@ -845,8 +887,7 @@ fn calibrate_writes_the_bars_the_app_then_uses() {
     let s = snapshot(&addr);
     let need = s.split(r#""tf":60,"candles":"#).nth(1).and_then(|r| r.split(r#""need":"#).nth(1)).and_then(|r| r.split(',').next()).and_then(|n| n.parse::<f64>().ok());
     assert!(need.is_some_and(|n| n > 0.53), "the 1m bar should be above break-even: {need:?}");
-    let _ = first.kill();
-    let _ = first.wait();
+    drop(first);
 
     let second = start_app(&["--no-calibration"]);
     let _running = Running(second, dir.clone());
@@ -855,6 +896,130 @@ fn calibrate_writes_the_bars_the_app_then_uses() {
         let _ = request(&addr, "POST", "/ingest", ext, &format!("stream\nEURUSD_otc,{:.3},1.08512\n", now + 1.0));
         snapshot(&addr).contains(r#""calibration":"Calibration off (--no-calibration)"#)
     });
+}
+
+#[test]
+fn auto_mode_picks_the_highest_payout_among_pairs_closing_together() {
+    let addr = free_addr();
+    let dir = std::env::temp_dir().join(format!("daytrade-pick-{}", std::process::id()));
+    let child = Command::new(BIN)
+        .args(["pocket", "--quiet", "--no-color", "--ui-addr", &addr, "--data-dir"])
+        .arg(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _running = Running(child, dir.clone());
+    wait_for("the UI server", || TcpStream::connect(&addr).is_ok());
+    let ext = Some("chrome-extension://smoke-test");
+    let ui = format!("http://{addr}");
+    let post = |path: &str, origin: Option<&str>, body: &str| {
+        let r = request(&addr, "POST", path, origin, body);
+        assert!(r.starts_with("HTTP/1.1 200"), "{path}: {r}");
+    };
+    let orders = || {
+        let r = request(&addr, "GET", "/bridge/orders", ext, "");
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        r.split("\r\n\r\n").nth(1).unwrap().lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 600;
+    let close = |k: i64| if k % 2 == 0 { 1.0852 } else { 1.0848 };
+    let candle = |asset: &str, k: i64| format!("{asset},{k}.0,1.08500\n{asset},{k}.5,{:.5}\n", close(k));
+    let history = |asset: &str| format!("history\n{}", (start..start + 590).map(|k| candle(asset, k)).collect::<String>());
+    // GBP/USD pays less than EUR/USD.
+    post("/ingest", ext, "assets\nEURUSD_otc,92,1,currency,EUR/USD OTC\nGBPUSD_otc,90,1,currency,GBP/USD OTC\n");
+    post("/ingest", ext, &history("EURUSD_otc"));
+    post("/ingest", ext, &history("GBPUSD_otc"));
+    post("/ingest", ext, &format!("stream\nEURUSD_otc,{}.0,1.08500\n", start + 589));
+    wait_for("EURUSD_otc to go live", || snapshot(&addr).contains(r#""asset":"EURUSD_otc","tf""#));
+    post("/api/select", Some(&ui), "asset=EURUSD_otc&tf=1");
+    post("/api/settings", Some(&ui), "mode=demo&stake=5&auto=1");
+    wait_for("auto mode", || {
+        let s = snapshot(&addr);
+        s.contains(r#""tf":1,"#) && s.contains(r#""phase":"live""#) && s.contains(r#""auto":true"#) && s.contains(r#""autoPick":"payout""#)
+    });
+
+    // GBP/USD's candle closes first, EUR/USD's right after: the trade goes to the 92% pair.
+    post("/ingest", ext, &format!("stream\n{}{}", candle("GBPUSD_otc", start + 590), candle("EURUSD_otc", start + 590)));
+    let first = orders();
+    assert!(first.len() == 1 && first[0].contains(",EURUSD_otc,"), "{first:?}");
+    let req = first[0].split(',').nth(1).unwrap();
+    post("/ingest", ext, &format!("orders\nclosed,{req},deal-1,4.6,1.0852\n"));
+
+    // Picking the first pair to signal instead: GBP/USD closes first and gets it.
+    post("/api/settings", Some(&ui), "paused=1&autoPick=first");
+    wait_for("the setting", || snapshot(&addr).contains(r#""autoPick":"first""#));
+    post("/ingest", ext, &format!("stream\nEURUSD_otc,{}.0,1.08500\n", start + 591));
+    wait_for("the first trade to settle", || snapshot(&addr).contains(r#""outcome":"WIN""#));
+    post("/api/settings", Some(&ui), "paused=0");
+    wait_for("unpaused", || snapshot(&addr).contains(r#""paused":false"#));
+    post("/ingest", ext, &format!("stream\nGBPUSD_otc,{}.0,1.08500\nEURUSD_otc,{}.5,{:.5}\n", start + 591, start + 591, close(start + 591)));
+    let next = orders();
+    assert!(next.len() == 1 && next[0].contains(",GBPUSD_otc,"), "{next:?}");
+}
+
+#[test]
+fn bounce_entry_enters_on_a_tick_against_the_trade() {
+    let addr = free_addr();
+    let dir = std::env::temp_dir().join(format!("daytrade-bounce-{}", std::process::id()));
+    let child = Command::new(BIN)
+        .args(["pocket", "--quiet", "--no-color", "--ui-addr", &addr, "--data-dir"])
+        .arg(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _running = Running(child, dir.clone());
+    wait_for("the UI server", || TcpStream::connect(&addr).is_ok());
+    let ext = Some("chrome-extension://smoke-test");
+    let ui = format!("http://{addr}");
+    let post = |path: &str, origin: Option<&str>, body: &str| {
+        let r = request(&addr, "POST", path, origin, body);
+        assert!(r.starts_with("HTTP/1.1 200"), "{path}: {r}");
+    };
+    let orders = || {
+        let r = request(&addr, "GET", "/bridge/orders", ext, "");
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        r.split("\r\n\r\n").nth(1).unwrap().lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    // An even start, so candle k is up when k is even: the fade rule says PUT after an up candle.
+    let start = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 600) & !1;
+    let close = |k: i64| if k % 2 == 0 { 1.0852 } else { 1.0848 };
+    let candle = |k: i64| format!("EURUSD_otc,{k}.0,1.08500\nEURUSD_otc,{k}.5,{:.5}\n", close(k));
+    post("/ingest", ext, "assets\nEURUSD_otc,92,1,currency,EUR/USD OTC\n");
+    post("/ingest", ext, &format!("history\n{}", (start..start + 590).map(candle).collect::<String>()));
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 590)));
+    wait_for("EURUSD_otc to go live", || snapshot(&addr).contains(r#""asset":"EURUSD_otc""#));
+    post("/api/select", Some(&ui), "asset=EURUSD_otc&tf=1");
+    post("/api/settings", Some(&ui), "mode=demo&stake=5&bounceWaitMs=-1&bounceMiss=skip");
+    wait_for("bounce entry on", || {
+        let s = snapshot(&addr);
+        s.contains(r#""tf":1,"#) && s.contains(r#""phase":"live""#) && s.contains(r#""bounceWaitMs":-1,"bounceMiss":"skip""#)
+    });
+
+    // Candle 590 (up) closes at 591.0: PUT. The only tick inside the window goes down, never against
+    // a PUT, so with "skip" nothing is placed; 592.0 ends the wait and closes candle 591 (down): CALL.
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 591)));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(snapshot(&addr).matches(r#""requestId""#).count(), 0, "no order without a tick against the trade");
+    // A tick down against the CALL 200 ms in: the trade enters there, marked as a bounce.
+    post("/ingest", ext, &format!("stream\nEURUSD_otc,{}.0,1.08500\nEURUSD_otc,{}.2,1.08490\n", start + 592, start + 592));
+    let first = orders();
+    assert!(first.len() == 1 && first[0].contains(",EURUSD_otc,call,5,"), "{first:?}");
+    wait_for("the bounced order", || snapshot(&addr).contains(r#""entryWait":200,"bounced":true,"status":"sent""#));
+    let req = first[0].split(',').nth(1).unwrap();
+    post("/ingest", ext, &format!("orders\nclosed,{req},deal-1,4.6,1.0852\n"));
+    post("/ingest", ext, &format!("stream\nEURUSD_otc,{}.5,{:.5}\n", start + 592, close(start + 592)));
+
+    // Entering at the end of the wait instead: the trade goes in on the last tick before it.
+    post("/api/settings", Some(&ui), "bounceMiss=place");
+    wait_for("place on a miss", || snapshot(&addr).contains(r#""bounceMiss":"place""#));
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 593)));
+    wait_for("the first trade to settle", || snapshot(&addr).contains(r#""entryWait":200,"bounced":true"#) && snapshot(&addr).contains(r#""outcome":"WIN""#));
+    post("/ingest", ext, &format!("stream\nEURUSD_otc,{}.0,1.08500\n", start + 594));
+    let next = orders();
+    assert!(next.len() == 1, "{next:?}");
+    wait_for("the placed order", || snapshot(&addr).contains(r#""entryWait":500,"bounced":false,"status":"sent""#));
 }
 
 #[test]
@@ -951,7 +1116,7 @@ fn a_dropped_trades_order_still_counts_and_the_run_survives_a_restart() {
             .spawn()
             .unwrap()
     };
-    let mut first = start_app(&dir);
+    let first = Kill(start_app(&dir));
     wait_for("the UI server", || TcpStream::connect(&addr).is_ok());
     let ext = Some("chrome-extension://smoke-test");
     let ui = format!("http://{addr}");
@@ -997,8 +1162,7 @@ fn a_dropped_trades_order_still_counts_and_the_run_survives_a_restart() {
     assert!(s.contains(r#""poExit":1.0848,"poOutcome":"LOSS","dropped":true"#), "{s}");
     let run = std::fs::read_to_string(dir.join("run.txt")).unwrap();
     assert!(run.starts_with("1\t5\tEURUSD_otc\t1000\t") && run.ends_with("\t-5\t0\n"), "{run}");
-    let _ = first.kill();
-    let _ = first.wait();
+    drop(first);
 
     // The run of losses carries on after a restart, at the same step.
     let second = start_app(&dir);

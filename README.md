@@ -66,7 +66,7 @@ What has been learned is saved to `training.txt` every minute, after chart histo
 **Pairs traded → Auto: any streaming pair** (or `--auto`) trades whichever pair has a qualified signal on the selected timeframe, not just the pair on screen. It trades pairs of the same kind as the selected one: Pocket Option pairs, or demo pairs.
 
 - **Auto pairs → choose…** limits it to the pairs you tick. With none ticked it trades any pair.
-- One trade at a time, taken from the first pair whose candle closes with a signal. So the multiplier after a loss, Pause and the real-money loss limit work as before.
+- One trade at a time. When several pairs signal in the same candle, the highest-paying one gets it (**Auto picks → Highest payout first**, `--auto-pick payout`, the default): the app waits 0.4 s after the first signal for the other pairs' candles to close, which Pocket Option sends in the same frames, then enters at the chosen pair's latest price. *First pair to signal* (`--auto-pick first`) trades the first candle to close, as before. So the multiplier after a loss, Pause and the real-money loss limit work as before.
 - After a loss, the multiplied step goes to whichever pair signals next (**After a loss, trade → Any pair that signals**, `--chain-pair any`, the default). *The pair that lost* (`--chain-pair stay`) waits for that pair's next signal instead; if it stops streaming, falls below the payout a multiplied step needs or is taken off the list, the run carries on with whichever pair signals next. October's trades gave no reason to wait: multiplied steps on the pair that lost won 46.5% (306 trades), and waiting stretched some chains over hours.
 - Each pair is held to its own payout: it must pay at least the minimum payout, and its rule must beat that payout's break-even.
 - Orders go to Pocket Option as usual, through the tab streaming that pair.
@@ -101,9 +101,15 @@ How orders are placed:
 - A candle whose closing price arrives late (prices stalled for a while) isn't traded: the trade has to open within the first tenth of the candle, between 1 and 5 seconds. Otherwise Pocket Option would run a full expiry from the late entry while the paper trade got only the rest of the candle.
 - Each order records the payout the paper trade was priced at, next to what Pocket Option paid, in `pocket-option-orders.jsonl`.
 
+**Bounce entry** (`--bounce-entry [ms]`, *Entry* in the account card, off by default) is an experiment for the real-market pairs, whose next tick reverses 61–66% of the time: after a signal at the candle close, the trade waits inside the entry window for the first tick that moves against its direction (a down-tick for a CALL) and enters there. If none comes within the wait (default: the entry window, 1–5 s), *else skip* drops the trade and *else enter at the window's end* (`--bounce-miss place`) enters on the last tick before the wait ran out. Every journal and order row records `entryWait` (ms after the candle close) and `bounced`, so the effect can be measured; `replay --all --bounce-entry` replays it on saved ticks.
+
 **Pause / Continue** (top right) stops all new trades: paper, demo and real. Signals and learning keep running.
 
 The **Pocket Option trades** tab shows each order's account, status (sent, open, won, lost or rejected) and the profit Pocket Option reports. These can differ slightly from the paper trades because of entry timing.
+
+## Real-market pairs
+
+Pairs without `_otc` in the name (`EURUSD`, `EURGBP`, …) are Pocket Option's real-market feeds. They flow through the bridge, the payout filter, the auto list, training and the journal like OTC pairs: open them in Pocket Option and they stream. Two differences matter. They are only open during market hours, which the asset table reports, so outside them they show as *closed* and are not traded. And their prices tick in smaller steps, so far more candles close where they opened: 4–7% ties at 1m against under 1.5% on OTC. A tie is refunded on Pocket Option and not scored here; the Training tab shows the tie rate next to a pair when it is over 3%, and in each cell's tooltip. The analysis of 4 Nov 2026 (`reports/analysis-2026-11-04.md`) found the only structure in any feed on these pairs, at the tick level; `reports/experiment-real-pairs.md` is the plan for testing it.
 
 ## Decision logs
 

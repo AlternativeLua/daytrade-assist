@@ -97,3 +97,26 @@ Replay of the saved ticks (18 pairs, 25–30 Oct, 92% payout, $10, ×2.1 up to 4
 Before: 23 configurations with trades; the best (5m Active, +5.2% over 407 trades) is 1.9 standard errors above a coin flip, and the best of 23 configurations on no-edge data reaches 1.9 half the time (53rd percentile): what luck gives with this many tries. This is the same 5m hint as in the 2 Nov report, now with its multiple-testing context. After: 8 configurations with any trades, 93 trades in all across 18 pairs and 24 configurations, i.e. the calibrated engine trades about 0.1% of candles on these feeds, which is the "do not trade" answer the data called for. The 93 that remain lost (37% won), as 93 trades picked from noise would.
 
 What to look for in the next weekly report: the live trade count against the replay's (a fresh engine per pair is stricter than one with weeks of training, so live should sit somewhat above 0.1% of candles but far below October's 0.7–15%); and that every experiment file under `reports/` was written before its run.
+
+## Phase 5: real-market pairs and payout-first selection (4 Nov)
+
+What changed:
+
+- **Payout-first auto mode**, `--auto-pick payout|first` / *Auto picks*, default **payout**: when several pairs signal in the same candle, auto mode waits 0.4 s after the first signal for the other pairs' closes and trades the highest-paying one, entering at that pair's latest price. Before, the first pair to close got it. Expect auto trades to open about 0.4 s later than before (`analyze_trades.py` prints the send time into the candle) and to sit on the pairs with the best payout. A deferred signal (one waiting for the last order's result) is also replaced by a higher-paying pair's in the same candle.
+- **Bounce entry**, `--bounce-entry [ms]` and `--bounce-miss skip|place` / *Entry*, default **off**: after a signal, the trade waits for the first tick against its direction inside the entry window and enters there; on a miss it is skipped or entered on the last tick before the wait ran out. Journal rows and order rows gain `entryWait` (ms after the candle close) and `bounced`. `replay --all --bounce-entry [--bounce-miss place]` replays it; the CSV gains `wait` and `bounced` columns.
+- **Real-market pairs**: nothing in the flow treated them differently; `isOpen` from the asset table already gates them to market hours. The engine now counts ties (candles closing where they opened), saved with the training (`training.txt` gains a trailing `ties` field) and shown in the Training tab as a tag next to pairs over 3% and in every cell's tooltip. Training rows in the UI carry `ties`.
+
+Replay of the saved real-pair ticks (EURUSD, EURGBP, EURCHF, AUDCAD, about 5 h each on 29 Oct; 1m and 5m; 92% payout, $10), the engine as it was before Phase 3 (no calibration, no split proof) since the calibrated engine makes no trades on 5 h of data:
+
+| configuration | entry | trades | won | flat/trade [95%] | first 70% | holdout 30% |
+|---|---|---|---|---|---|---|
+| 1m Active | at the close | 149 | 50.7% | −2.4% [−17.1, +13.0] | 74, −7.7% | 75, +2.9% |
+| 1m Active | bounce, skip on a miss | 127 (all bounced) | 53.0% | +1.6% [−14.3, +18.2] | 70, +0.3% | 57, +3.2% |
+| 1m Active | bounce, place on a miss | 149 (127 bounced) | 51.5% | −1.1% [−15.2, +13.6] | 74, −3.8% | 75, +1.6% |
+| 1m No track record check | at the close | 140 | 46.3% | −10.7% [−26.4, +5.1] | 97, −9.9% | 43, −12.5% |
+| 1m No track record check | bounce, skip | 115 (all bounced) | 50.5% | −2.9% [−19.5, +13.7] | 87, −2.7% | 28, −3.4% |
+| 5m, any level | | 0 | | | | |
+
+Bounce entry moved the 1m result up by 4–8 points per trade on every level, which is the direction the tick-level finding predicts, but the best configuration (1m Active with bounce, +1.6%) is 0.7 standard errors above a coin flip, at the 33rd percentile of what the best of 3 configurations reaches on no-edge data. **Five hours on four pairs is far too little to say anything**: the intervals are ±15 points wide and there were no 5m trades at all. With calibration on, none of these configurations trade. The week of real-pair ticks in `reports/experiment-real-pairs.md` is what would settle it; its pass rule is 300+ trades per setting with the flat result above zero on both halves.
+
+What to look for in the next weekly report: `entryWait` on auto trades (about 400 ms more than before), whether the highest-paying pair took the trade when two closed together (candle rows of the same slot), and, once the real-pair week starts, the tie rate and the open hours of each real pair in the payouts log.

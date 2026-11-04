@@ -84,6 +84,12 @@ OPTIONS:
     --journal <FILE>    Trade journal for the UI's History tab [default: in the data folder]
     --data-dir <DIR>    Where the app keeps tick logs, the journal and the bridge extension
     --auto              Trade any streaming pair with a qualified signal, one trade at a time
+    --auto-pick <payout|first>  Of the pairs that signal in the same candle, trade the highest
+                        paying one, or the first to close           [default: payout]
+    --bounce-entry [MS] After a signal, enter on the first tick against the trade's direction,
+                        waiting up to MS (default: the entry window); off unless given
+    --bounce-miss <skip|place>  With no such tick in time: skip the trade, or place it at the
+                        end of the wait                             [default: skip]
     --fresh-run         Start at the base stake instead of carrying on the last session's run of losses
     --keep-awake        Keep the computer and its screen awake (e.g. to run overnight)
     --no-demo           (app) Don't add the simulated DEMO pairs
@@ -173,6 +179,10 @@ pub struct Config {
     pub no_calibration: bool,
     pub calibration_runs: u32,
     pub calibration_candles: u32,
+    pub auto_pick: session::AutoPick,
+    /// Bounce entry: 0 off, -1 the entry window, else the longest wait in ms.
+    pub bounce_wait_ms: i64,
+    pub bounce_miss: session::BounceMiss,
     /// `replay --all`: timeframes and levels to try, the holdout share and the CSV file.
     replay_tfs: Vec<i64>,
     replay_levels: Vec<strategy::Frequency>,
@@ -256,6 +266,9 @@ fn parse_args() -> Result<Config, String> {
         no_calibration: false,
         calibration_runs: 200,
         calibration_candles: 3000,
+        auto_pick: session::AutoPick::Payout,
+        bounce_wait_ms: 0,
+        bounce_miss: session::BounceMiss::Skip,
         replay_tfs: Vec::new(),
         replay_levels: Vec::new(),
         holdout: 0.3,
@@ -277,6 +290,17 @@ fn parse_args() -> Result<Config, String> {
     };
 
     while let Some(flag) = args.next() {
+        // `--bounce-entry` takes an optional number.
+        if flag == "--bounce-entry" {
+            cfg.bounce_wait_ms = match args.peek().and_then(|v| v.parse::<i64>().ok()) {
+                Some(ms) if ms > 0 => {
+                    args.next();
+                    ms
+                }
+                _ => -1,
+            };
+            continue;
+        }
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         macro_rules! num {
             ($field:expr) => {{
@@ -362,6 +386,14 @@ fn parse_args() -> Result<Config, String> {
             "--browser" => cfg.window = false,
             "--auto" => cfg.auto = true,
             "--fresh-run" => cfg.fresh_run = true,
+            "--auto-pick" => {
+                let v = value(&flag)?;
+                cfg.auto_pick = session::AutoPick::parse(&v).ok_or(format!("bad value `{v}` for {flag}, use payout or first"))?;
+            }
+            "--bounce-miss" => {
+                let v = value(&flag)?;
+                cfg.bounce_miss = session::BounceMiss::parse(&v).ok_or(format!("bad value `{v}` for {flag}, use skip or place"))?;
+            }
             "--no-calibration" => cfg.no_calibration = true,
             "--no-split-proof" => cfg.params.split_proof = false,
             "--runs" => num!(cfg.calibration_runs),
@@ -424,6 +456,7 @@ fn replay_all(cfg: &Config) -> io::Result<()> {
         params: cfg.params,
         calibration,
         seed: cfg.sim.seed,
+        bounce: (cfg.bounce_wait_ms != 0).then_some((cfg.bounce_wait_ms, cfg.bounce_miss == session::BounceMiss::Place)),
     };
     eprintln!("replaying {} pairs on {} timeframes at {} levels…", files.len(), settings.tfs.len(), settings.levels.len());
     let rows = harness::run(&settings, &files);

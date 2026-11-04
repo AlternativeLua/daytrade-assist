@@ -11,6 +11,10 @@ pub struct Trade {
     pub payout: f64,
     /// Martingale step the stake was sized at (0 = base stake).
     pub step: u32,
+    /// How long after the signal's candle close the trade entered, in ms.
+    pub wait_ms: i64,
+    /// Entered on a tick against its direction (bounce entry).
+    pub bounced: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,6 +228,8 @@ impl Paper {
             stake,
             payout: self.payout,
             step: self.step,
+            wait_ms: 0,
+            bounced: false,
         });
         true
     }

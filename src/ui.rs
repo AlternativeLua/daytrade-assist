@@ -78,6 +78,8 @@ pub struct TrainingRow {
     /// What a rule's lower bound and the track record's lower bound must beat here.
     pub need: f64,
     pub track_need: f64,
+    /// Candles that closed where they opened (refunded, not scored): common on real-market pairs.
+    pub ties: u32,
 }
 
 pub enum Event {
@@ -161,6 +163,9 @@ pub struct OrderSent {
     /// The payout the paper trade was priced at, to compare with what Pocket Option pays.
     pub payout: f64,
     pub time_ms: i64,
+    /// How long after the candle close it entered, and whether on a tick against it (bounce entry).
+    pub wait_ms: i64,
+    pub bounced: bool,
 }
 
 /// Orders waiting for the bridge, which long-polls `/bridge/orders`.
@@ -215,6 +220,11 @@ pub struct Status {
     pub day_chains_lost: u32,
     /// Paused by a daily cap.
     pub daily_stop: bool,
+    /// In auto mode, which of the pairs signalling in the same candle gets the trade.
+    pub auto_pick: crate::session::AutoPick,
+    /// Bounce entry: 0 off, -1 the entry window, else ms.
+    pub bounce_wait_ms: i64,
+    pub bounce_miss: crate::session::BounceMiss,
     pub payout: Option<f64>,
     pub open: bool,
     pub can_trade: bool,
@@ -261,6 +271,8 @@ struct PoOrder {
     amount: f64,
     expiry_secs: i64,
     payout: f64,
+    wait_ms: i64,
+    bounced: bool,
     status: &'static str,
     deal_id: String,
     open_price: Option<f64>,
@@ -273,7 +285,7 @@ impl PoOrder {
     fn json(&self) -> String {
         let opt = |x: Option<f64>| x.map_or("null".into(), num);
         format!(
-            r#"{{"account":"{}","requestId":"{}","time":{},"asset":"{}","side":"{}","amount":{},"expiry":{},"payout":{},"status":"{}","dealId":"{}","openPrice":{},"closePrice":{},"profit":{},"error":"{}"}}"#,
+            r#"{{"account":"{}","requestId":"{}","time":{},"asset":"{}","side":"{}","amount":{},"expiry":{},"payout":{},"entryWait":{},"bounced":{},"status":"{}","dealId":"{}","openPrice":{},"closePrice":{},"profit":{},"error":"{}"}}"#,
             self.account.name(),
             escape(&self.request_id),
             self.time_ms,
@@ -282,6 +294,8 @@ impl PoOrder {
             num(self.amount),
             self.expiry_secs,
             num(self.payout),
+            self.wait_ms,
+            self.bounced,
             self.status,
             escape(&self.deal_id),
             opt(self.open_price),
@@ -601,6 +615,9 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                 chain_pair: form.get("chainPair").and_then(|v| ChainPair::parse(v)),
                 daily_loss_limit: num("dailyLossLimit").filter(|l| *l >= 0.0),
                 chain_loss_limit: form.get("chainLossLimit").and_then(|v| v.parse::<u32>().ok()).filter(|n| *n <= 1000),
+                auto_pick: form.get("autoPick").and_then(|v| crate::session::AutoPick::parse(v)),
+                bounce_wait_ms: form.get("bounceWaitMs").and_then(|v| v.parse::<i64>().ok()).filter(|n| (-1..=60_000).contains(n)),
+                bounce_miss: form.get("bounceMiss").and_then(|v| crate::session::BounceMiss::parse(v)),
                 mode: match form.get("mode").map(String::as_str) {
                     Some("off") => Some(TradeMode::Off),
                     Some("demo") => Some(TradeMode::Demo),
@@ -1088,6 +1105,8 @@ impl Hub {
                     amount: o.amount,
                     expiry_secs: o.expiry_secs,
                     payout: o.payout,
+                    wait_ms: o.wait_ms,
+                    bounced: o.bounced,
                     status: "sent",
                     deal_id: String::new(),
                     open_price: None,
@@ -1139,14 +1158,15 @@ impl Hub {
                             )
                         });
                         format!(
-                            r#"{{"asset":"{}","tf":{},"candles":{},"best":{best},"track":{},"proven":{},"need":{},"trackNeed":{}}}"#,
+                            r#"{{"asset":"{}","tf":{},"candles":{},"best":{best},"track":{},"proven":{},"need":{},"trackNeed":{},"ties":{}}}"#,
                             escape(&r.asset),
                             r.period_ms / 1000,
                             r.candles,
                             track_json(&r.track),
                             r.proven,
                             num(r.need),
-                            num(r.track_need)
+                            num(r.track_need),
+                            r.ties
                         )
                     }),
                 );
@@ -1161,7 +1181,7 @@ impl Hub {
                 let previous = std::mem::take(&mut self.status);
                 self.auto = st.auto;
                 self.status = format!(
-                    r#"{{"mode":"{}","paused":{},"lossLimit":{},"realPnl":{},"stopReason":{},"stake":{},"stakePct":{},"baseAmount":{},"chainRisk":{},"chainMult":{},"chainMinPayout":{},"chainPair":"{}","inRun":{},"dailyLossLimit":{},"chainLossLimit":{},"dayPnl":{},"dayChainsLost":{},"dailyStop":{},"payout":{},"open":{},"canTrade":{},"minPayout":{},"nextStake":{},"canAfford":{},"step":{},"resumedStep":{},"steps":{},"mult":{},"z":{},"trackZ":{},"trackMin":{},"frequency":{},"awake":"{}","awakeOk":{},"auto":{},"autoPairs":{},"heldOn":{},"autoList":[{}],"balance":{},"startBalance":{},"sync":{},"poDemo":{},"poReal":{}}}"#,
+                    r#"{{"mode":"{}","paused":{},"lossLimit":{},"realPnl":{},"stopReason":{},"stake":{},"stakePct":{},"baseAmount":{},"chainRisk":{},"chainMult":{},"chainMinPayout":{},"chainPair":"{}","inRun":{},"dailyLossLimit":{},"chainLossLimit":{},"dayPnl":{},"dayChainsLost":{},"dailyStop":{},"autoPick":"{}","bounceWaitMs":{},"bounceMiss":"{}","payout":{},"open":{},"canTrade":{},"minPayout":{},"nextStake":{},"canAfford":{},"step":{},"resumedStep":{},"steps":{},"mult":{},"z":{},"trackZ":{},"trackMin":{},"frequency":{},"awake":"{}","awakeOk":{},"auto":{},"autoPairs":{},"heldOn":{},"autoList":[{}],"balance":{},"startBalance":{},"sync":{},"poDemo":{},"poReal":{}}}"#,
                     st.mode.name(),
                     st.paused,
                     num(st.loss_limit),
@@ -1180,6 +1200,9 @@ impl Hub {
                     num(st.day_pnl),
                     st.day_chains_lost,
                     st.daily_stop,
+                    st.auto_pick.name(),
+                    st.bounce_wait_ms,
+                    st.bounce_miss.name(),
                     st.payout.map_or("null".into(), num),
                     st.open,
                     st.can_trade,
@@ -1362,7 +1385,7 @@ impl Hub {
     fn trade_json(&self, s: &Settlement, rule: Option<Pick>, asset: &str, period_ms: i64) -> String {
         let outcome = outcome_name(s.outcome);
         format!(
-            r#"{{"session":{},"asset":"{}","tf":{},"source":"{}","time":{},"side":"{}","entry":{},"exit":{},"outcome":"{outcome}","pnl":{},"stake":{},"step":{},"payout":{},"rule":{},"rate":{},"poExit":{},"poOutcome":{},"dropped":{}}}"#,
+            r#"{{"session":{},"asset":"{}","tf":{},"source":"{}","time":{},"side":"{}","entry":{},"exit":{},"outcome":"{outcome}","pnl":{},"stake":{},"step":{},"payout":{},"rule":{},"rate":{},"poExit":{},"poOutcome":{},"dropped":{},"entryWait":{},"bounced":{}}}"#,
             self.session,
             escape(asset),
             period_ms / 1000,
@@ -1380,6 +1403,8 @@ impl Hub {
             s.po_exit.map_or("null".into(), num),
             s.po_outcome.map_or("null".into(), |o| format!("\"{}\"", outcome_name(o))),
             s.dropped,
+            s.trade.wait_ms,
+            s.trade.bounced,
         )
     }
 
