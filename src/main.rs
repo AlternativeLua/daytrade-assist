@@ -69,6 +69,7 @@ OPTIONS:
     --journal <FILE>    Trade journal for the UI's History tab [default: in the data folder]
     --data-dir <DIR>    Where the app keeps tick logs, the journal and the bridge extension
     --auto              Trade any streaming pair with a qualified signal, one trade at a time
+    --fresh-run         Start at the base stake instead of carrying on the last session's run of losses
     --keep-awake        Keep the computer and its screen awake (e.g. to run overnight)
     --no-demo           (app) Don't add the simulated DEMO pairs
     --demo              (pocket) Add the simulated DEMO pairs
@@ -128,6 +129,8 @@ pub struct Config {
     pub require_payout: bool,
     pub awake: Awake,
     pub auto: bool,
+    /// Don't resume the multiplier step saved by the last session.
+    pub fresh_run: bool,
     demo: bool,
     window: bool,
     sim: SimParams,
@@ -189,6 +192,7 @@ fn parse_args() -> Result<Config, String> {
         require_payout: bridged,
         awake: Awake::Off,
         auto: false,
+        fresh_run: false,
         demo: source_is_app,
         window: true,
         sim: SimParams {
@@ -260,6 +264,7 @@ fn parse_args() -> Result<Config, String> {
             "--demo" => cfg.demo = true,
             "--browser" => cfg.window = false,
             "--auto" => cfg.auto = true,
+            "--fresh-run" => cfg.fresh_run = true,
             "--keep-awake" => cfg.awake = Awake::Display,
             "-h" | "--help" => return Err(String::new()),
             _ => return Err(format!("unknown option `{flag}`")),

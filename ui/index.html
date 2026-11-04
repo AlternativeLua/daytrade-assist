@@ -849,7 +849,8 @@ function renderAccount() {
 
   const s2 = S.status, gate = $('gate');
   if (s2) {
-    const stake = s2.steps ? ` · next stake ${s2.nextStake.toFixed(2)}${s2.step ? ` (after ${s2.step} loss${s2.step > 1 ? 'es' : ''})` : ''}` : ` · stake ${s2.nextStake.toFixed(2)}`;
+    const resumed = s2.resumedStep != null ? ` · Resumed run at step ${s2.resumedStep} from the last session` : '';
+    const stake = (s2.steps ? ` · next stake ${s2.nextStake.toFixed(2)}${s2.step ? ` (after ${s2.step} loss${s2.step > 1 ? 'es' : ''})` : ''}` : ` · stake ${s2.nextStake.toFixed(2)}`) + resumed;
     const where = s2.mode === 'off' ? '' : isDemo(S.asset) ? ' · demo pair, paper only' : s2.mode === 'real' ? ' · placing REAL-money orders' : ' · placing on Pocket Option demo';
     const autoWhere = s2.mode === 'off' ? '' : isDemo(S.asset) ? ' · demo pairs, paper only' : s2.mode === 'real' ? ' · placing REAL-money orders' : ' · placing on Pocket Option demo';
     const autoOpen = S.open && S.open.asset ? ` · open: ${S.open.side} ${pairName(S.open.asset)}`

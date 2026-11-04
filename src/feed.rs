@@ -45,8 +45,9 @@ pub enum OrderResult {
     /// Never placed: refused by Pocket Option or the bridge, or not picked up in
     /// time. `too_big` when Pocket Option refused the amount as over its maximum.
     Failed { too_big: bool },
-    /// Settled, with the profit Pocket Option paid (negative for a loss).
-    Closed { profit: f64 },
+    /// Settled, with the profit Pocket Option paid (negative for a loss) and
+    /// the price it settled on, when the bridge saw one.
+    Closed { profit: f64, close_price: Option<f64> },
 }
 
 /// Settings changed from the UI; `None` leaves a setting as it is.

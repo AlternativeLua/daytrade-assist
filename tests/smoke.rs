@@ -57,6 +57,18 @@ fn snapshot(addr: &str) -> String {
     }
 }
 
+/// Every decision-log row written so far, across days.
+fn decision_log(dir: &std::path::Path) -> String {
+    let Ok(entries) = std::fs::read_dir(dir.join("logs")) else { return String::new() };
+    let mut out = String::new();
+    for e in entries.flatten() {
+        if e.file_name().to_string_lossy().starts_with("decisions-") {
+            out.push_str(&std::fs::read_to_string(e.path()).unwrap_or_default());
+        }
+    }
+    out
+}
+
 fn wait_for(what: &str, mut check: impl FnMut() -> bool) {
     let start = Instant::now();
     while !check() {
@@ -242,16 +254,22 @@ fn autotrade_hands_orders_to_the_bridge() {
     post("/api/settings", Some(&ui), "paused=1&mode=off");
     wait_for("pause", || snapshot(&addr).contains(r#""mode":"off","paused":true"#));
     post("/ingest", ext, &format!("stream\n{}{}{}", candle(start + 593), candle(start + 594), candle(start + 595)));
-    let log_dir = dir.join("logs");
     wait_for("the decision log", || {
-        std::fs::read_dir(&log_dir).ok().and_then(|mut d| d.next()).and_then(|e| e.ok()).is_some_and(|e| {
-            let log = std::fs::read_to_string(e.path()).unwrap_or_default();
-            log.contains(r#""type":"candle""#)
-                && log.contains(r#""type":"order""#)
-                && log.contains(r#""bases":["#)
-                && log.lines().any(|l| l.contains(r#""traded":false"#) && l.contains(r#""paused":true"#))
-        })
+        let log = decision_log(&dir);
+        log.contains(r#""type":"candle""#)
+            && log.contains(r#""type":"order""#)
+            && log.contains(r#""bases":["#)
+            && log.lines().any(|l| l.contains(r#""traded":false"#) && l.contains(r#""paused":true"#))
     });
+    // The asset table is logged too, one row per change.
+    let payouts = std::fs::read_dir(dir.join("logs"))
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("payouts-"))
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .unwrap_or_default();
+    assert!(payouts.contains(r#""asset":"EURUSD_otc","payout":0.92,"open":true,"kind":"currency""#), "{payouts}");
+    assert_eq!(payouts.lines().count(), 1, "{payouts}");
 }
 
 #[test]
@@ -360,11 +378,27 @@ fn auto_mode_trades_another_pair() {
     });
     assert!(!snapshot(&addr).contains(r#""balance":1000,"startBalance":1000,"#));
 
+    // No result ever came from Pocket Option, so the candle close settled it, and the journal says so.
+    assert!(snapshot(&addr).contains(r#""poExit":null,"poOutcome":null,"dropped":false"#));
+
     // Resetting the P&L starts the account over and clears the session's trades, not the journal.
     post("/api/settings", Some(&ui), "resetPnl=1");
     wait_for("the reset account", || {
         let s = snapshot(&addr);
         s.contains(r#""balance":1000,"startBalance":1000,"#) && s.contains(r#""trades":[]"#) && s.contains(r#""journal":[{"#)
+    });
+
+    // Auto mode logs every pair's candles, not only the one on screen: GBP/USD's two closes
+    // (one traded), and EUR/USD's once it closes a candle too.
+    post("/ingest", ext, &format!("stream\n{}", candle("EURUSD_otc", start + 591)));
+    wait_for("both pairs' candles in the decision log", || {
+        let log = decision_log(&dir);
+        let rows = |asset: &str| {
+            log.lines().filter(|l| l.contains(r#""type":"candle""#) && l.contains(&format!(r#""asset":"{asset}","tf":1,"#))).count()
+        };
+        rows("GBPUSD_otc") >= 2
+            && rows("EURUSD_otc") >= 1
+            && log.lines().any(|l| l.contains(r#""asset":"GBPUSD_otc","tf":1,"#) && l.contains(r#""traded":true,"entry":1.085"#))
     });
 }
 
@@ -575,11 +609,94 @@ fn the_multiplier_follows_what_pocket_option_paid() {
     let s = snapshot(&addr);
     assert!(s.matches(r#""outcome":"#).count() == 2 && !s.contains(r#""stake":10.5,"#), "{s}");
 
-    // The next signal waits for this order's result before its stake is set, then opens.
+    // The candle closes, but the paper trade is held open for Pocket Option's result instead of
+    // settling on the candle close, and the next signal waits with it.
     post("/ingest", ext, &format!("stream\nEURUSD_otc,{}.0,1.08500\n", start + 594));
-    wait_for("the paper trade to settle", || snapshot(&addr).matches(r#""outcome":"WIN""#).count() == 4);
-    assert_eq!(snapshot(&addr).matches(r#""requestId""#).count(), 3);
+    thread::sleep(Duration::from_millis(500));
+    let s = snapshot(&addr);
+    assert!(s.matches(r#""outcome":"#).count() == 2 && s.contains(r#""open":{"#), "{s}");
+    assert_eq!(s.matches(r#""requestId""#).count(), 3);
     post("/ingest", ext, &format!("orders\nclosed,{req},deal-3,4.6,1.0852\n"));
+    wait_for("the trade to settle Pocket Option's way", || {
+        let s = snapshot(&addr);
+        s.contains(r#""poExit":1.0852,"poOutcome":"WIN","dropped":false"#) && s.matches(r#""outcome":"WIN""#).count() == 2
+    });
+    // The first trade: the candle closed up, Pocket Option settled it as a loss, and the journal shows both.
+    let s = snapshot(&addr);
+    assert!(s.contains(r#""outcome":"LOSS","pnl":-5,"stake":5,"step":0,"payout":0.92"#), "{s}");
+    assert!(s.contains(r#""exit":1.0852,"outcome":"LOSS""#) && s.contains(r#""poExit":1.0849,"poOutcome":"LOSS""#), "{s}");
     let (_, amount) = order();
     assert_eq!(amount, "5");
+}
+
+#[test]
+fn a_dropped_trades_order_still_counts_and_the_run_survives_a_restart() {
+    let addr = free_addr();
+    let dir = std::env::temp_dir().join(format!("daytrade-dropped-{}", std::process::id()));
+    let start_app = |dir: &PathBuf| {
+        Command::new(BIN)
+            .args(["pocket", "--quiet", "--no-color", "--ui-addr", &addr, "--data-dir"])
+            .arg(dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut first = start_app(&dir);
+    wait_for("the UI server", || TcpStream::connect(&addr).is_ok());
+    let ext = Some("chrome-extension://smoke-test");
+    let ui = format!("http://{addr}");
+    let post = |path: &str, origin: Option<&str>, body: &str| {
+        let r = request(&addr, "POST", path, origin, body);
+        assert!(r.starts_with("HTTP/1.1 200"), "{path}: {r}");
+    };
+
+    let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 600;
+    let close = |k: i64| if k % 2 == 0 { 1.0852 } else { 1.0848 };
+    let candle = |k: i64| format!("EURUSD_otc,{k}.0,1.08500\nEURUSD_otc,{k}.5,{:.5}\n", close(k));
+    post("/ingest", ext, "assets\nEURUSD_otc,92,1,currency,EUR/USD OTC\n");
+    post("/ingest", ext, &format!("history\n{}", (start..start + 590).map(candle).collect::<String>()));
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 590)));
+    wait_for("EURUSD_otc to go live", || snapshot(&addr).contains(r#""asset":"EURUSD_otc""#));
+    post("/api/select", Some(&ui), "asset=EURUSD_otc&tf=1");
+    post("/api/settings", Some(&ui), "mode=demo&stake=5&mult=2.1");
+    wait_for("demo trading on 1s candles", || {
+        let s = snapshot(&addr);
+        s.contains(r#""tf":1,"#) && s.contains(r#""phase":"live""#) && s.contains(r#""mode":"demo""#) && s.contains(r#""stake":5,"#)
+    });
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 591)));
+    let orders = request(&addr, "GET", "/bridge/orders", ext, "");
+    let line = orders.lines().last().unwrap().to_owned();
+    let req = line.split(',').nth(1).unwrap().to_owned();
+    assert!(line.ends_with(",5,1,demo"), "{line}");
+    post("/ingest", ext, &format!("orders\nopened,{req},deal-1,1.085\n"));
+
+    // Prices stop. After two candles and ten seconds the paper trade is dropped, without a result.
+    wait_for("the trade to be dropped", || decision_log(&dir).contains(r#""type":"dropped""#));
+    let s = snapshot(&addr);
+    assert!(s.contains(r#""open":null"#) && s.contains(r#""nextStake":5,"#) && s.contains(r#""balance":1000,"#), "{s}");
+
+    // Pocket Option settles the order as a loss long after: the step follows it, the loss is
+    // booked into the account, and the journal records it as an order-only settlement.
+    post("/ingest", ext, &format!("orders\nclosed,{req},deal-1,-5,1.0848\n"));
+    wait_for("the dropped order's result to count", || {
+        let s = snapshot(&addr);
+        s.contains(r#""nextStake":10.5,"canAfford":true,"step":1,"#) && s.contains(r#""balance":995,"startBalance":1000,"#)
+    });
+    let s = snapshot(&addr);
+    assert!(s.contains(r#""source":"feed""#) && s.contains(r#""exit":1.0848,"outcome":"LOSS","pnl":-5,"stake":5,"step":0,"#), "{s}");
+    assert!(s.contains(r#""poExit":1.0848,"poOutcome":"LOSS","dropped":true"#), "{s}");
+    assert_eq!(std::fs::read_to_string(dir.join("run.txt")).unwrap(), "1\t5\tEURUSD_otc\t1000\n");
+    let _ = first.kill();
+    let _ = first.wait();
+
+    // The run of losses carries on after a restart, at the same step.
+    let second = start_app(&dir);
+    let _running = Running(second, dir.clone());
+    wait_for("the UI server again", || TcpStream::connect(&addr).is_ok());
+    wait_for("the resumed run", || {
+        let _ = request(&addr, "POST", "/ingest", ext, &format!("stream\n{}", candle(start + 592)));
+        let s = snapshot(&addr);
+        s.contains(r#""nextStake":10.5,"canAfford":true,"step":1,"resumedStep":1,"#)
+    });
 }

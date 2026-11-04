@@ -23,7 +23,8 @@ The app keeps its data in `~/Library/Application Support/Daytrade Assist` on mac
 - `ticks/`: one log per pair, used for training on the next start.
 - `training.txt`: what every pair has learned on every timeframe, carried over between sessions.
 - `journal.jsonl`: trade history.
-- `logs/`: decision logs.
+- `run.txt`: the run of losses in progress, so a restart carries on at the same multiplier step.
+- `logs/`: decision logs, and a log of every change in Pocket Option's asset table.
 - The browser extension: `pocket-option-bridge/` for Chromium browsers, and `pocket-option-bridge-firefox/` plus `pocket-option-bridge-firefox.xpi` for Firefox-based browsers.
 
 Replacing the app with a newer version keeps all of it.
@@ -69,7 +70,7 @@ What has been learned is saved to `training.txt` every minute, after chart histo
 - Each pair is held to its own payout: it must pay at least the minimum payout, and its rule must beat that payout's break-even.
 - Orders go to Pocket Option as usual, through the tab streaming that pair.
 - Switching the chart doesn't reset the auto account or close its trade.
-- If the open trade's pair stops sending prices, the trade is dropped after three candles. A real-money order behind it counts as lost toward the loss limit.
+- If the open trade's pair stops sending prices, the paper trade is dropped after two candles and ten seconds. The order behind it is still running on Pocket Option: when its result arrives, it sets the multiplier and its profit or loss is booked into the account, journaled with `dropped: true`. Until then a real-money order counts as lost toward the loss limit.
 
 ## Running overnight
 
@@ -94,7 +95,7 @@ How orders are placed:
 - The extension sends Pocket Option's own `openOrder` message, the same one the site's Buy buttons send, through your open Pocket Option tab.
 - It only sends an order on a connection whose login matches the order's account: demo orders on a demo login, real orders on a real-money login. A mismatch is refused and shown in the app, never guessed.
 - An order the extension hasn't picked up within 3 seconds is dropped, never placed late.
-- Pocket Option's result decides the multiplier, not the paper trade's. Its entry and exit can be a tick away from the app's candle, so the two sometimes disagree. When a signal arrives before the last order's result, it waits for it (up to 5 seconds into the candle on 1m) and is skipped if it doesn't come in time. With no result 5 seconds after expiry, the paper result is used.
+- Pocket Option's result settles the paper trade, not the app's candle close. Its entry and exit can be a tick away from the app's candle, so the two disagreed on about 3% of trades when each kept its own result. Now the paper trade is held open until Pocket Option's result arrives, up to 5 seconds after its candle closes, and settles the way Pocket Option paid it: the multiplier follows, and the journal row keeps both prices (`exit` is the candle close, `poExit` and `poOutcome` are Pocket Option's). With no result 5 seconds after the candle closes, the candle close settles it. A signal that arrives while the result is due waits for it (up to 5 seconds into the candle on 1m) and is skipped if it doesn't come in time.
 - An order that is never placed (refused by Pocket Option, no tab streaming the pair, or not picked up in time) isn't booked as a paper trade. Any run of losses ends there, because the multiplied stake meant to recover it never went in. When Pocket Option refuses an amount as too big (`IncorrectMaxAmount`), later runs end before reaching that amount.
 - A candle whose closing price arrives late (prices stalled for a while) isn't traded: the trade has to open within the first tenth of the candle, between 1 and 5 seconds. Otherwise Pocket Option would run a full expiry from the late entry while the paper trade got only the rest of the candle.
 - Each order records the payout the paper trade was priced at, next to what Pocket Option paid, in `pocket-option-orders.jsonl`.
@@ -105,7 +106,16 @@ The **Pocket Option trades** tab shows each order's account, status (sent, open,
 
 ## Decision logs
 
-Each live candle is appended to `logs/decisions-YYYY-MM-DD.jsonl` in the data folder. Each line records the candle's prices, all 12 base signals, the chosen rule and its record, whether it traded, and the payout, mode and stake settings at the time. Settlements, Pocket Option order results and every settings change are logged there too. **Open decision logs folder** in the account card shows the folder. These logs are what's needed to review and refine the strategy later: share the folder, or point Claude at it.
+Each live candle is appended to `logs/decisions-YYYY-MM-DD.jsonl` in the data folder. Each line records the candle's prices, all 12 base signals, the chosen rule and its record, whether it traded, and the payout, mode and stake settings at the time. Settlements, Pocket Option order results and every settings change are logged there too. Besides the pair on screen, every pair auto mode may trade is logged on the traded timeframe, and other streaming pairs log the candles with a signal or a candidate rule, so the pairs auto mode actually trades can be reviewed. Every change in Pocket Option's asset table goes to `logs/payouts-YYYY-MM-DD.jsonl` (`t`, `asset`, `payout`, `open`), which is how a weekly report measures time spent at each payout. **Open decision logs folder** in the account card shows the folder. These logs are what's needed to review and refine the strategy later: share the folder, or point Claude at it.
+
+Two scripts read them (standard-library Python, no packages needed):
+
+```
+python3 scripts/analyze_trades.py --days 7       # trades vs break-even, runs, paper vs Pocket Option, builds, payouts, settings
+python3 scripts/calibration_check.py --days 30   # claimed confidence vs realised hit rate, candle by candle
+```
+
+`analyze_trades.py` prints everything on this computer's clock: Pocket Option's feed clock runs about 2 hours ahead, and the script measures the offset from the orders' request ids. `calibration_check.py` is the first thing to run after any strategy change: on a feed with no pattern every row sits near 50%, and a calibrated engine shows the realised rate rising with the claimed one.
 
 ## Payouts and stake sizing
 
@@ -120,6 +130,8 @@ Each live candle is appended to `logs/decisions-YYYY-MM-DD.jsonl` in the data fo
 **Amount and multiplier after a loss** (`--stake`, `--martingale` default 4, `--martingale-mult` default 2.1). After a loss the next amount is multiplied by 2.1, up to 4 losses in a row (10 → 21 → 44.10 → 92.61 → 194.48). A win, a fifth loss in a row, or a multiplied amount the paper balance can't cover goes back to the base amount. You can change all three in the app's account card, or set *After a loss* to keep the same amount.
 
 At an 85% payout, 2.1× recovers the earlier losses if the win comes within 3 losses. Five losses in a row cost 36.2× the base amount.
+
+A run of losses survives a restart. The step, the run's base amount and the pair it is held on are saved to `run.txt` in the data folder whenever they change, and the next start carries on from there: the account card says *Resumed run at step N* until the run moves on. **Reset P&L** ends the run, and `--fresh-run` starts at the base amount without one.
 
 What multiplying does and doesn't do (6 simulated runs × 20,000 candles each, $10 base stake, ×2):
 
@@ -191,6 +203,7 @@ daytrade-assist pocket --tf 30s                     # bridge + web UI + terminal
 daytrade-assist sim --revert 0.2 --tf 1m            # instant backtest on simulated ticks
 daytrade-assist replay ticks.csv --asset EURUSD_otc --tf 15s
 daytrade-assist tcp 127.0.0.1:7000 --ui             # push `asset,timestamp,price` lines from anything
+daytrade-assist app --fresh-run                     # don't carry on the last session's run of losses
 daytrade-assist --help
 ```
 

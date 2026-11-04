@@ -1,10 +1,10 @@
 use std::collections::{HashMap, VecDeque};
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Stdout, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
-use std::time::Instant;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use crate::Config;
 use crate::candle::{Candle, MIN_PERIOD_MS};
@@ -26,9 +26,11 @@ const TRAINING_SAVE_SECS: u64 = 60;
 const STOPPED_MS: i64 = 30_000;
 /// Pairs that sent prices this recently count as streaming.
 const STREAMING_MS: i64 = 10_000;
-/// How long after its expiry to wait for an order's result from Pocket Option
-/// before the paper result decides the next stake instead.
+/// How long after its candle closes to hold a mirrored paper trade open for
+/// Pocket Option's result, before the candle close settles it instead.
 const RESULT_WAIT_MS: i64 = 5_000;
+/// Orders of dropped trades kept until their result arrives.
+const MAX_DROPPED: usize = 10;
 
 /// How far into a candle a trade may still open. A candle whose closing tick
 /// comes later than this (prices stalled) is skipped: Pocket Option would
@@ -43,19 +45,67 @@ fn late_entry(ts_ms: i64, period_ms: i64) -> bool {
 }
 
 /// A trade mirrored to Pocket Option. Its result there, not the paper one,
-/// sets the multiplier for the next trade, because that's what the account
-/// was paid. The two can differ by a tick at entry or exit.
+/// settles the trade and sets the multiplier for the next one, because that's
+/// what the account was paid. The two can differ by a tick at entry or exit.
 struct Mirrored {
     request_id: String,
     on: (AssetId, i64),
-    step: u32,
+    trade: Trade,
     stake: f64,
-    /// Whether the paper trade has settled.
-    settled: bool,
-    /// Pocket Option's result, when it came before the paper trade settled.
-    result: Option<Outcome>,
-    /// After this the paper result stands, so a missing result can't stop trading.
+    /// Placed with real money, so its result counts toward the loss limit.
+    real: bool,
+    /// Pocket Option's outcome and close price, once they are in.
+    result: Option<(Outcome, Option<f64>)>,
+    /// The candle close the paper trade is being held at while the result is due.
+    candle_close: Option<f64>,
+    /// Once the candle has closed: after this the candle close settles the
+    /// trade, so a missing result can't stop trading.
     until_ms: i64,
+    /// The paper trade was dropped (its prices stopped). The order is still
+    /// running on Pocket Option, and its result is booked when it arrives.
+    dropped: bool,
+}
+
+/// The run of losses in progress, kept in the data folder so a restart
+/// carries on at the same multiplier step instead of silently starting over.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunState {
+    pub step: u32,
+    /// Base amount the run started at.
+    pub base: f64,
+    /// Pair and timeframe the run is held on, for auto mode.
+    pub on: Option<(String, i64)>,
+}
+
+impl RunState {
+    /// `step  base  asset  period_ms`, tab-separated; the last two are empty
+    /// when no pair holds the run.
+    pub fn load(path: &Path) -> Option<Self> {
+        let text = fs::read_to_string(path).ok()?;
+        let mut f = text.trim_end().split('\t');
+        let step = f.next()?.trim().parse().ok()?;
+        let base = f.next()?.trim().parse::<f64>().ok().filter(|b| b.is_finite() && *b >= 0.0)?;
+        let on = match (f.next(), f.next()) {
+            (Some(asset), Some(tf)) if !asset.is_empty() => Some((asset.to_owned(), tf.trim().parse().ok()?)),
+            _ => None,
+        };
+        Some(Self { step, base, on })
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let (asset, tf) = self.on.as_ref().map_or((String::new(), String::new()), |(a, tf)| (a.clone(), tf.to_string()));
+        fs::write(path, format!("{}\t{}\t{asset}\t{tf}\n", self.step, self.base))
+    }
+}
+
+fn outcome_of(profit: f64) -> Outcome {
+    if profit > 0.0 {
+        Outcome::Win
+    } else if profit < 0.0 {
+        Outcome::Loss
+    } else {
+        Outcome::Tie
+    }
 }
 
 /// A signal that came while the last order's result was still due. It opens
@@ -181,7 +231,18 @@ pub struct Session {
     balance_path: Option<PathBuf>,
     /// The Pocket Option order behind the latest trade, until its result is in.
     mirrored: Option<Mirrored>,
+    /// Orders whose paper trade was dropped, still waiting for their result.
+    dropped: Vec<Mirrored>,
     deferred: Option<Deferred>,
+    /// Where the run of losses in progress is kept between sessions.
+    run_path: Option<PathBuf>,
+    /// A run saved by the last session, applied once the live account exists.
+    pending_run: Option<RunState>,
+    saved_run: Option<RunState>,
+    /// The step the run was resumed at, shown until the run moves on.
+    resumed_step: Option<u32>,
+    /// Decision time of the selected pair's last candle close, for its log row in auto mode.
+    last_close_ns: u64,
 }
 
 impl Session {
@@ -205,6 +266,8 @@ impl Session {
         let training_path = cfg.data_dir.as_ref().map(|d| d.join("training.txt"));
         let balance_path = cfg.data_dir.as_ref().map(|d| d.join("pocket-option-balance.txt"));
         let frequency_path = cfg.data_dir.as_ref().map(|d| d.join("trade-frequency.txt"));
+        let run_path = cfg.data_dir.as_ref().map(|d| d.join("run.txt"));
+        let pending_run = run_path.as_deref().filter(|_| !cfg.fresh_run).and_then(RunState::load).filter(|r| r.step > 0);
         let saved_frequency = frequency_path
             .as_deref()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -273,7 +336,13 @@ impl Session {
             po_balance,
             balance_path,
             mirrored: None,
+            dropped: Vec::new(),
             deferred: None,
+            run_path,
+            pending_run,
+            saved_run: None,
+            resumed_step: None,
+            last_close_ns: 0,
         })
     }
 
@@ -285,7 +354,16 @@ impl Session {
         // On this thread: on Windows only the thread that asked can let the computer sleep again.
         self.set_awake(self.cfg.awake);
         let mut done = 0;
-        while let Ok(input) = rx.recv() {
+        loop {
+            let input = match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(input) => input,
+                // Nothing arrived for a second: held trades still settle, stalled ones are dropped, logs flush.
+                Err(RecvTimeoutError::Timeout) => {
+                    self.housekeeping()?;
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
             match input {
                 Input::Tick(id, t) => self.on_input_tick(id, t)?,
                 Input::Backfill { asset, ticks, save } => self.backfill(asset, ticks, save)?,
@@ -381,6 +459,7 @@ impl Session {
                 Input::OrderResult { request_id, result } => self.on_order_result(&request_id, result),
                 Input::Flush(done) => {
                     self.save_training();
+                    self.save_run();
                     self.flush_logs()?;
                     let _ = done.send(());
                 }
@@ -559,16 +638,24 @@ impl Session {
             self.background_close(id, t, period_ms, &closed, &sig)?;
         }
         if first || self.last_housekeeping.elapsed().as_millis() >= 1000 {
-            self.last_housekeeping = Instant::now();
-            self.drop_stale_trade();
-            self.follow_streaming()?;
-            self.flush_logs()?;
-            self.push_assets();
-            if self.last_save.elapsed().as_secs() >= TRAINING_SAVE_SECS {
-                self.save_training();
-            } else if self.last_training_push.elapsed().as_secs() >= TRAINING_PUSH_SECS {
-                self.push_training();
-            }
+            self.housekeeping()?;
+        }
+        Ok(())
+    }
+
+    /// Bookkeeping that runs about once a second, after any decision: overdue
+    /// results, stalled trades, pair following, log flushing and training saves.
+    fn housekeeping(&mut self) -> io::Result<()> {
+        self.last_housekeeping = Instant::now();
+        self.result_overdue();
+        self.drop_stale_trade();
+        self.follow_streaming()?;
+        self.flush_logs()?;
+        self.push_assets();
+        if self.last_save.elapsed().as_secs() >= TRAINING_SAVE_SECS {
+            self.save_training();
+        } else if self.last_training_push.elapsed().as_secs() >= TRAINING_PUSH_SECS {
+            self.push_training();
         }
         Ok(())
     }
@@ -577,44 +664,67 @@ impl Session {
     /// this asset and timeframe and the selected pipeline isn't the one running
     /// it; in auto mode, opens a trade here if nothing is open.
     fn background_close(&mut self, id: AssetId, t: Tick, period_ms: i64, closed: &Candle, sig: &Signal) -> io::Result<()> {
-        let selected = self.active == Some(id) && period_ms == self.learner.agg.period_ms();
+        let traded_tf = period_ms == self.learner.agg.period_ms();
+        let selected = self.active == Some(id) && traded_tf;
         if self.trade_on == Some((id, period_ms)) && (self.auto || !selected) {
             let rule = self.open_pick;
             if let Some(s) = self.settle(closed) {
                 self.open_pick = None;
-                if let Some(ui) = &self.ui {
-                    ui.send(Event::Settled {
-                        s,
-                        rule,
-                        balance: self.paper.balance,
-                        asset: self.series[id as usize].name.clone(),
-                        period_ms,
-                    });
-                }
-                if !self.quiet {
-                    self.p.settlement(&mut self.out, &s, &self.paper)?;
-                }
-                self.push_status();
+                self.report_settled(s, rule, (id, period_ms));
             }
         }
 
-        if !self.auto || self.paused || self.paper.open.is_some() || period_ms != self.learner.agg.period_ms() {
-            return Ok(());
-        }
-        let Some(side) = sig.side else { return Ok(()) };
-        if !self.auto_may_trade(id, period_ms) || (self.live && late_entry(t.ts_ms, period_ms)) {
-            return Ok(());
-        }
-        if self.live && self.awaiting_result() {
-            // The first pair to signal in a candle gets it, as when nothing is waited for.
-            let slot = t.ts_ms.div_euclid(period_ms);
-            if self.deferred.is_none_or(|d| d.slot != slot) {
-                self.deferred = Some(Deferred { id, period_ms, side, best: sig.best, slot });
+        let mut opened = false;
+        if self.auto && !self.paused && traded_tf {
+            if self.mirrored.is_some() {
+                self.result_overdue();
             }
-            return Ok(());
+            if let Some(side) = sig.side {
+                if self.auto_may_trade(id, period_ms) && !(self.live && late_entry(t.ts_ms, period_ms)) {
+                    if self.live && self.awaiting_result() {
+                        // The first pair to signal in a candle gets it, as when nothing is waited for.
+                        let slot = t.ts_ms.div_euclid(period_ms);
+                        if self.deferred.is_none_or(|d| d.slot != slot) {
+                            self.deferred = Some(Deferred { id, period_ms, side, best: sig.best, slot });
+                        }
+                    } else if self.paper.open.is_none() {
+                        opened = self.open_on(id, period_ms, side, sig.best, t);
+                    }
+                }
+            }
         }
-        self.open_on(id, period_ms, side, sig.best, t);
+
+        // The decision log: the pair on screen logs through `on_tick`, except in
+        // auto mode, where this is where its trades are decided. Other pairs on
+        // the traded timeframe log every candle while auto mode may trade them,
+        // and otherwise the candles with something to review.
+        if self.live && traded_tf {
+            let held = self.held_run() == Some((id, period_ms));
+            let log = if selected {
+                self.auto
+            } else {
+                (self.auto && self.auto_allows(id) && self.same_kind(id)) || sig.side.is_some() || sig.best.is_some() || held
+            };
+            if log {
+                if let Some(ui) = &self.ui {
+                    ui.send(Event::BackgroundClosed {
+                        asset: self.series[id as usize].name.clone(),
+                        period_ms,
+                        candle: *closed,
+                        sig: *sig,
+                        entry: opened.then_some(t.price),
+                        ns: if selected { self.last_close_ns } else { 0 },
+                    });
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Whether the pair is the same kind as the one on screen: a live feed, or a simulated demo pair.
+    fn same_kind(&self, id: AssetId) -> bool {
+        let demo = is_demo(&self.series[id as usize].name);
+        self.active.is_some_and(|a| is_demo(&self.series[a as usize].name) == demo)
     }
 
     /// Whether auto mode may open a trade on this pair now: it's on the list,
@@ -622,9 +732,7 @@ impl Session {
     /// pair as the one on screen (live feed or simulated demo), and is open
     /// and paying enough.
     fn auto_may_trade(&self, id: AssetId, period_ms: i64) -> bool {
-        let demo = is_demo(&self.series[id as usize].name);
-        let same_kind = self.active.is_some_and(|a| is_demo(&self.series[a as usize].name) == demo);
-        self.auto_allows(id) && self.held_run().is_none_or(|run| run == (id, period_ms)) && same_kind && self.tradeable(id)
+        self.auto_allows(id) && self.held_run().is_none_or(|run| run == (id, period_ms)) && self.same_kind(id) && self.tradeable(id)
     }
 
     /// Opens a paper trade on `id` at its own payout, mirrors it to Pocket
@@ -645,33 +753,35 @@ impl Session {
         true
     }
 
-    /// Whether the last order's result from Pocket Option is still due, so
-    /// the next trade's stake isn't known yet. Past its deadline the paper
-    /// result stands.
-    fn awaiting_result(&mut self) -> bool {
-        let Some(m) = &self.mirrored else { return false };
-        if now_ms() < m.until_ms {
-            return true;
-        }
-        self.mirrored = None;
-        false
+    /// Whether the last trade's candle has closed but Pocket Option's result
+    /// is still due, so the trade is held open and the next stake isn't known
+    /// yet. Past the deadline the candle close settles it.
+    fn awaiting_result(&self) -> bool {
+        self.mirrored.as_ref().is_some_and(|m| m.result.is_none() && m.candle_close.is_some() && now_ms() < m.until_ms)
     }
 
-    /// Pocket Option's result for an order. A loss there multiplies the next
-    /// stake and a win resets it, whatever the paper trade said. An order that
-    /// was never placed isn't a trade: its paper trade is dropped and the run
-    /// of losses ends, since the multiplied stake it was meant to recover with
-    /// never went in.
+    /// Pocket Option's result for an order. It settles the paper trade, so a
+    /// loss there multiplies the next stake and a win resets it, whatever the
+    /// candle said. An order that was never placed isn't a trade: its paper
+    /// trade is dropped and the run of losses ends, since the multiplied stake
+    /// it was meant to recover with never went in. The result of an order
+    /// whose paper trade was dropped is booked when it arrives.
     fn on_order_result(&mut self, request_id: &str, result: OrderResult) {
+        if let Some(i) = self.dropped.iter().position(|m| m.request_id == request_id) {
+            let m = self.dropped.remove(i);
+            if let OrderResult::Closed { profit, close_price } = result {
+                self.book_dropped(m, profit, close_price);
+            }
+            return;
+        }
         let Some(m) = self.mirrored.as_mut().filter(|m| m.request_id == request_id) else { return };
         match result {
             OrderResult::Failed { too_big } => {
                 if too_big {
                     self.paper.stake_cap = self.paper.stake_cap.min(m.stake);
                 }
-                let settled = m.settled;
                 self.mirrored = None;
-                if !settled && self.paper.void().is_some() {
+                if self.paper.void().is_some() {
                     self.trade_on = None;
                     self.open_pick = None;
                     self.open_mirror = TradeMode::Off;
@@ -683,26 +793,60 @@ impl Session {
                 self.run_on = None;
                 self.open_deferred();
             }
-            OrderResult::Closed { profit } => {
-                let outcome = if profit > 0.0 {
-                    Outcome::Win
-                } else if profit < 0.0 {
-                    Outcome::Loss
-                } else {
-                    Outcome::Tie
-                };
-                if !m.settled {
-                    m.result = Some(outcome);
-                    return;
+            OrderResult::Closed { profit, close_price } => {
+                let outcome = outcome_of(profit);
+                match m.candle_close {
+                    // The candle hasn't closed yet: the trade settles this way when it does.
+                    None => {
+                        m.result = Some((outcome, close_price));
+                        return;
+                    }
+                    Some(exit) => {
+                        let on = m.on;
+                        let rule = self.open_pick.take();
+                        match self.settle_now(exit, Some((outcome, close_price))) {
+                            Some(s) => self.report_settled(s, rule, on),
+                            None => self.mirrored = None,
+                        }
+                        self.open_deferred();
+                    }
                 }
-                let (step, on) = (m.step, m.on);
-                self.mirrored = None;
-                self.paper.step_after(step, outcome);
-                self.run_on = (self.paper.step > 0).then_some(on);
-                self.open_deferred();
             }
         }
         self.push_status();
+    }
+
+    /// Books the result of an order whose paper trade was dropped: the
+    /// multiplier step follows it, its profit goes into the account, and it
+    /// is journaled as an order-only settlement.
+    fn book_dropped(&mut self, m: Mirrored, profit: f64, close_price: Option<f64>) {
+        let outcome = outcome_of(profit);
+        let s = self.paper.book(m.trade, close_price.unwrap_or(m.trade.entry), outcome, profit);
+        if m.real {
+            // The drop counted the stake as lost; count what Pocket Option paid instead.
+            self.real_pnl += m.trade.stake;
+            self.count_real(profit);
+        }
+        self.run_on = (self.paper.step > 0).then_some(m.on);
+        self.report_settled(s, None, m.on);
+        self.open_deferred();
+    }
+
+    /// Settles a trade held for Pocket Option's result on its candle close
+    /// once the result is overdue, so a missing result can't stop trading.
+    fn result_overdue(&mut self) {
+        let Some(m) = &self.mirrored else { return };
+        let (Some(exit), None) = (m.candle_close, m.result) else { return };
+        if now_ms() < m.until_ms {
+            return;
+        }
+        let on = m.on;
+        let rule = self.open_pick.take();
+        match self.settle_now(exit, None) {
+            Some(s) => self.report_settled(s, rule, on),
+            None => self.mirrored = None,
+        }
+        self.open_deferred();
     }
 
     /// Opens the signal held back while waiting for a result, if its candle
@@ -717,22 +861,63 @@ impl Session {
         }
     }
 
-    /// Settles the open trade on `closed`, and counts it toward the real-money loss limit.
+    /// Settles the open trade on `closed` once it has expired: Pocket
+    /// Option's way when its result is in, and on the candle close when there
+    /// is no order behind it. While the result is still due, the trade is
+    /// held open for it (up to `RESULT_WAIT_MS`) and nothing settles yet.
     fn settle(&mut self, closed: &Candle) -> Option<Settlement> {
-        let s = self.paper.settle(closed)?;
+        self.paper.open.filter(|t| closed.slot >= t.expiry_slot)?;
+        let mut po = None;
         if let Some(m) = self.mirrored.as_mut().filter(|m| Some(m.on) == self.trade_on) {
-            m.settled = true;
-            if let Some(outcome) = m.result {
-                self.paper.step_after(m.step, outcome);
-                self.mirrored = None;
+            match m.result {
+                Some(r) => po = Some(r),
+                None if m.candle_close.is_none() => {
+                    m.candle_close = Some(closed.close);
+                    m.until_ms = now_ms() + RESULT_WAIT_MS;
+                    return None;
+                }
+                None if now_ms() < m.until_ms => return None,
+                None => {}
             }
         }
+        self.settle_now(closed.close, po)
+    }
+
+    /// Settles the open trade at the candle close `exit`, with Pocket Option's
+    /// outcome when that decided it, moves the run of losses on and counts
+    /// the result toward the real-money loss limit.
+    fn settle_now(&mut self, exit: f64, po: Option<(Outcome, Option<f64>)>) -> Option<Settlement> {
+        let s = match po {
+            Some((outcome, po_exit)) => self.paper.settle_as(exit, outcome, po_exit),
+            None => self.paper.settle_at(exit),
+        }?;
+        if self.mirrored.as_ref().is_some_and(|m| Some(m.on) == self.trade_on) {
+            self.mirrored = None;
+        }
+        self.resumed_step = None;
         self.run_on = if self.paper.step > 0 { self.trade_on } else { None };
         self.trade_on = None;
         if std::mem::replace(&mut self.open_mirror, TradeMode::Off) == TradeMode::Real {
             self.count_real(s.pnl);
         }
         Some(s)
+    }
+
+    /// Shows, journals and prints a settlement.
+    fn report_settled(&mut self, s: Settlement, rule: Option<Pick>, on: (AssetId, i64)) {
+        if let Some(ui) = &self.ui {
+            ui.send(Event::Settled {
+                s,
+                rule,
+                balance: self.paper.balance,
+                asset: self.series[on.0 as usize].name.clone(),
+                period_ms: on.1,
+            });
+        }
+        if !self.quiet {
+            let _ = self.p.settlement(&mut self.out, &s, &self.paper).and_then(|_| self.out.flush());
+        }
+        self.push_status();
     }
 
     fn count_real(&mut self, pnl: f64) {
@@ -772,7 +957,15 @@ impl Session {
         self.paper.void();
         self.trade_on = None;
         self.open_pick = None;
-        self.mirrored = None;
+        // The order behind it is still running on Pocket Option: its result
+        // still sets the multiplier, and is booked when it arrives.
+        if let Some(mut m) = self.mirrored.take_if(|m| m.on == (id, period_ms)) {
+            m.dropped = true;
+            if self.dropped.len() >= MAX_DROPPED {
+                self.dropped.remove(0);
+            }
+            self.dropped.push(m);
+        }
         if std::mem::replace(&mut self.open_mirror, TradeMode::Off) == TradeMode::Real {
             self.count_real(-trade.stake);
         }
@@ -817,11 +1010,13 @@ impl Session {
         self.mirrored = Some(Mirrored {
             request_id: request_id.clone(),
             on: (id, period_ms),
-            step: trade.step,
+            trade,
             stake: amount,
-            settled: false,
+            real: self.mode == TradeMode::Real,
             result: None,
-            until_ms: now_ms() + period_ms + RESULT_WAIT_MS,
+            candle_close: None,
+            until_ms: i64::MAX,
+            dropped: false,
         });
         ui.place_order(OrderSent {
             account: self.mode,
@@ -966,6 +1161,7 @@ impl Session {
             self.open_mirror = mirror;
             self.run_on = run_on;
         }
+        self.resume_run();
         self.phase(Phase::Live);
         self.push_assets();
         self.apply_payout();
@@ -1013,7 +1209,37 @@ impl Session {
         self.push_status();
     }
 
-    fn push_status(&self) {
+    /// Carries on the run of losses saved by the last session, once the live
+    /// account exists, so a restart doesn't reset the multiplier silently.
+    fn resume_run(&mut self) {
+        let Some(r) = self.pending_run.take() else { return };
+        self.paper.resume(r.step, r.base);
+        self.run_on = r.on.as_ref().map(|(name, tf)| (self.registry.id(name), *tf));
+        if let Some((id, _)) = self.run_on {
+            self.ensure_series(id);
+        }
+        self.resumed_step = Some(self.paper.step).filter(|s| *s > 0);
+    }
+
+    /// Writes the run of losses in progress whenever it changes.
+    fn save_run(&mut self) {
+        let Some(path) = &self.run_path else { return };
+        let state = RunState {
+            step: self.paper.step,
+            base: self.paper.run_base(),
+            on: self.run_on.and_then(|(id, tf)| self.series.get(id as usize).map(|s| (s.name.clone(), tf))),
+        };
+        if self.saved_run.as_ref() == Some(&state) {
+            return;
+        }
+        match state.save(path) {
+            Ok(()) => self.saved_run = Some(state),
+            Err(e) => eprintln!("couldn't save the run to {}: {e}", path.display()),
+        }
+    }
+
+    fn push_status(&mut self) {
+        self.save_run();
         if let Some(ui) = &self.ui {
             let known = self.active_payout();
             ui.send(Event::Status(Status {
@@ -1032,6 +1258,7 @@ impl Session {
                 next_stake: self.paper.next_stake(),
                 can_afford: self.paper.can_afford(),
                 step: self.paper.step,
+                resumed_step: self.resumed_step,
                 steps: self.martingale.steps,
                 mult: self.martingale.mult,
                 z: self.params.z,
@@ -1132,6 +1359,8 @@ impl Session {
         let balance = self.synced_balance().unwrap_or(self.balance);
         self.paper.reset(balance);
         self.run_on = None;
+        self.pending_run = None;
+        self.resumed_step = None;
         if let Some(ui) = &self.ui {
             ui.send(Event::AccountReset { balance });
         }
@@ -1160,6 +1389,9 @@ impl Session {
             // Live in auto mode, `background_close` runs the trades on every pair, this one included.
             let auto = self.live && self.auto;
             let mine = self.active.is_some_and(|id| self.trade_on == Some((id, period_ms)));
+            if !auto && mine && self.mirrored.is_some() {
+                self.result_overdue();
+            }
             let settled = if !auto && mine { self.settle(&closed) } else { None };
             let settled_rule = settled.and_then(|_| self.open_pick.take());
             let new_slot = self.learner.agg.slot(tick.ts_ms);
@@ -1177,6 +1409,7 @@ impl Session {
             let dt = t0.elapsed();
             self.close_lat.record(dt);
             self.tick_lat.record(dt);
+            self.last_close_ns = dt.as_nanos() as u64;
             self.learning = sig.learning.is_some();
             self.signals += sig.side.is_some() as u32;
 
@@ -1192,9 +1425,9 @@ impl Session {
                     self.place_order(id, trade, period_ms, tick.ts_ms);
                 }
             }
-            if let Some(ui) = &self.ui {
+            if self.ui.is_some() {
                 if let (Some(s), Some(id)) = (settled, self.active) {
-                    ui.send(Event::Settled {
+                    self.ui.as_ref().unwrap().send(Event::Settled {
                         s,
                         rule: settled_rule,
                         balance: self.paper.balance,
@@ -1205,12 +1438,15 @@ impl Session {
                 if settled.is_some() || opened {
                     self.push_status();
                 }
+                let ui = self.ui.as_ref().unwrap();
                 ui.send(Event::Closed {
                     candle: closed,
                     sig,
                     entry: opened.then_some((tick.price, new_slot)),
                     ns: dt.as_nanos() as u64,
                     records: *self.learner.engine.records(),
+                    // In auto mode this pair's trades are decided in `background_close`, which logs it.
+                    log: !auto,
                 });
             }
             if !self.quiet {
@@ -1530,6 +1766,22 @@ impl Printer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_round_trips_through_its_file() {
+        let dir = std::env::temp_dir().join(format!("da-run-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("run.txt");
+        let held = RunState { step: 3, base: 12.5, on: Some(("EURUSD_otc".into(), 60_000)) };
+        held.save(&path).unwrap();
+        assert_eq!(RunState::load(&path), Some(held));
+        let free = RunState { step: 1, base: 100.0, on: None };
+        free.save(&path).unwrap();
+        assert_eq!(RunState::load(&path), Some(free));
+        fs::write(&path, "x\ty\n").unwrap();
+        assert_eq!(RunState::load(&path), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn late_entries_are_skipped() {

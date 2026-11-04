@@ -1,3 +1,4 @@
+#[cfg(test)]
 use crate::candle::Candle;
 use crate::strategy::Side;
 
@@ -22,9 +23,17 @@ pub enum Outcome {
 #[derive(Clone, Copy, Debug)]
 pub struct Settlement {
     pub trade: Trade,
+    /// The candle close the paper trade would settle on.
     pub exit: f64,
     pub outcome: Outcome,
     pub pnl: f64,
+    /// Pocket Option's close price, when its result decided the outcome.
+    pub po_exit: Option<f64>,
+    /// Pocket Option's outcome, when it decided the trade.
+    pub po_outcome: Option<Outcome>,
+    /// The paper trade was dropped (its prices stopped) and this is the
+    /// order's result, booked when it arrived.
+    pub dropped: bool,
 }
 
 /// Stake sizing after losses: multiply the stake by `mult` after each loss, for
@@ -106,6 +115,19 @@ impl Paper {
     fn next_step(&self) -> u32 {
         let stake = self.stake_at(self.step);
         if self.step > 0 && (self.balance < stake || stake >= self.stake_cap) { 0 } else { self.step }
+    }
+
+    /// Base amount of the current run of losses.
+    pub fn run_base(&self) -> f64 {
+        self.run_base
+    }
+
+    /// Carries on a run of losses from an earlier session.
+    pub fn resume(&mut self, step: u32, run_base: f64) {
+        self.step = step.min(self.martingale.steps);
+        if run_base > 0.0 && run_base.is_finite() {
+            self.run_base = run_base;
+        }
     }
 
     /// Sets the multiplier step after a trade sized at `step` ended in
@@ -201,41 +223,88 @@ impl Paper {
         Some(trade)
     }
 
-    pub fn settle(&mut self, closed: &Candle) -> Option<Settlement> {
-        let trade = self.open.filter(|t| closed.slot >= t.expiry_slot)?;
-        self.open = None;
-        let exit = closed.close;
-        let outcome = if exit == trade.entry {
+    /// How a trade ends at `exit`.
+    pub fn outcome_at(trade: &Trade, exit: f64) -> Outcome {
+        if exit == trade.entry {
             Outcome::Tie
         } else if (exit > trade.entry) == (trade.side == Side::Call) {
             Outcome::Win
         } else {
             Outcome::Loss
-        };
+        }
+    }
+
+    /// Settles the open trade on `closed` once it has expired. The session
+    /// applies this rule itself, because it may hold a trade for Pocket
+    /// Option's result instead.
+    #[cfg(test)]
+    pub fn settle(&mut self, closed: &Candle) -> Option<Settlement> {
+        self.open.filter(|t| closed.slot >= t.expiry_slot)?;
+        self.settle_at(closed.close)
+    }
+
+    /// Settles the open trade at `exit`, whatever its expiry.
+    pub fn settle_at(&mut self, exit: f64) -> Option<Settlement> {
+        let trade = self.open?;
+        self.close(trade, exit, Self::outcome_at(&trade, exit), None)
+    }
+
+    /// Settles the open trade with an outcome decided elsewhere (Pocket
+    /// Option's), priced at the trade's payout. `exit` is the candle close,
+    /// kept for the record next to Pocket Option's own close price.
+    pub fn settle_as(&mut self, exit: f64, outcome: Outcome, po_exit: Option<f64>) -> Option<Settlement> {
+        let trade = self.open?;
+        self.close(trade, exit, outcome, Some((outcome, po_exit)))
+    }
+
+    fn close(&mut self, trade: Trade, exit: f64, outcome: Outcome, po: Option<(Outcome, Option<f64>)>) -> Option<Settlement> {
+        self.open = None;
         self.step_after(trade.step, outcome);
         let pnl = match outcome {
-            Outcome::Win => {
-                self.wins += 1;
-                trade.stake * trade.payout
-            }
-            Outcome::Loss => {
-                self.losses += 1;
-                -trade.stake
-            }
-            Outcome::Tie => {
-                self.ties += 1;
-                0.0
-            }
+            Outcome::Win => trade.stake * trade.payout,
+            Outcome::Loss => -trade.stake,
+            Outcome::Tie => 0.0,
         };
-        self.balance += pnl;
-        self.peak = self.peak.max(self.balance);
-        self.max_drawdown = self.max_drawdown.max(self.peak - self.balance);
+        self.count(outcome, pnl);
         Some(Settlement {
             trade,
             exit,
             outcome,
             pnl,
+            po_exit: po.and_then(|(_, exit)| exit),
+            po_outcome: po.map(|(o, _)| o),
+            dropped: false,
         })
+    }
+
+    /// Books the result of a trade that was dropped before it settled (its
+    /// prices stopped), as Pocket Option paid it: the step follows the
+    /// outcome and the profit goes into the balance.
+    pub fn book(&mut self, trade: Trade, exit: f64, outcome: Outcome, pnl: f64) -> Settlement {
+        self.staked += trade.stake;
+        self.max_stake = self.max_stake.max(trade.stake);
+        self.step_after(trade.step, outcome);
+        self.count(outcome, pnl);
+        Settlement {
+            trade,
+            exit,
+            outcome,
+            pnl,
+            po_exit: Some(exit),
+            po_outcome: Some(outcome),
+            dropped: true,
+        }
+    }
+
+    fn count(&mut self, outcome: Outcome, pnl: f64) {
+        match outcome {
+            Outcome::Win => self.wins += 1,
+            Outcome::Loss => self.losses += 1,
+            Outcome::Tie => self.ties += 1,
+        }
+        self.balance += pnl;
+        self.peak = self.peak.max(self.balance);
+        self.max_drawdown = self.max_drawdown.max(self.peak - self.balance);
     }
 
     pub fn decided(&self) -> u32 {
@@ -386,6 +455,44 @@ mod tests {
         assert_eq!(p.step, 0);
         p.step_after(1, Outcome::Tie);
         assert_eq!(p.next_stake(), 20.0);
+    }
+
+    #[test]
+    fn settles_the_way_pocket_option_did() {
+        let mut p = Paper::new(1000.0, 10.0, 0.9, Martingale { steps: 2, mult: 2.0 });
+        p.open(Side::Call, 1.0, 0);
+        // The candle closed up, but Pocket Option's own tick at expiry was down.
+        let s = p.settle_as(1.1, Outcome::Loss, Some(0.99)).unwrap();
+        assert_eq!((s.outcome, s.exit, s.po_exit, s.po_outcome, s.dropped), (Outcome::Loss, 1.1, Some(0.99), Some(Outcome::Loss), false));
+        assert_eq!((p.losses, p.step, p.next_stake()), (1, 1, 20.0));
+        assert!((p.balance - 990.0).abs() < 1e-9);
+        let s = p.settle_at(1.0);
+        assert!(s.is_none());
+    }
+
+    #[test]
+    fn a_dropped_trades_result_is_booked_when_it_arrives() {
+        let mut p = Paper::new(1000.0, 10.0, 0.9, Martingale { steps: 2, mult: 2.0 });
+        p.open(Side::Call, 1.0, 0);
+        p.settle(&closing_at(0, 0.9));
+        p.open(Side::Call, 1.0, 1);
+        let trade = p.void().unwrap();
+        assert_eq!((trade.stake, p.staked), (20.0, 10.0));
+        // Pocket Option paid the dropped order as a win: the run ends and the profit lands.
+        let s = p.book(trade, 1.05, Outcome::Win, 18.0);
+        assert!(s.dropped && s.po_outcome == Some(Outcome::Win));
+        assert_eq!((p.step, p.wins, p.staked, p.max_stake), (0, 1, 30.0, 20.0));
+        assert!((p.balance - 1008.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_run_can_be_resumed() {
+        let mut p = Paper::new(1000.0, 10.0, 0.9, Martingale { steps: 4, mult: 2.1 });
+        p.resume(2, 25.0);
+        assert_eq!((p.step, p.run_base(), p.in_run()), (2, 25.0, true));
+        assert!((p.next_stake() - 25.0 * 2.1 * 2.1).abs() < 1e-9);
+        p.resume(9, 0.0);
+        assert_eq!((p.step, p.run_base()), (4, 25.0));
     }
 
     #[test]

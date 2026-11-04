@@ -104,10 +104,22 @@ pub enum Event {
         entry: Option<(f64, i64)>,
         ns: u64,
         records: [Record; EXPERTS],
+        /// Whether to write its decision-log row here (auto mode logs it with the trade decision instead).
+        log: bool,
     },
     Preview {
         slot: i64,
         sig: Signal,
+    },
+    /// A candle closed on a pair or timeframe other than the one on screen,
+    /// for the decision log only. `entry` is set when auto mode traded it.
+    BackgroundClosed {
+        asset: String,
+        period_ms: i64,
+        candle: Candle,
+        sig: Signal,
+        entry: Option<f64>,
+        ns: u64,
     },
     Settled {
         s: Settlement,
@@ -190,6 +202,8 @@ pub struct Status {
     /// Whether the paper balance covers the next stake.
     pub can_afford: bool,
     pub step: u32,
+    /// The step a run of losses was resumed at from the last session, until it moves on.
+    pub resumed_step: Option<u32>,
     pub steps: u32,
     pub mult: f64,
     pub z: f64,
@@ -262,6 +276,8 @@ impl PoOrder {
 /// reviewing and refining the strategy later.
 struct DecisionLog {
     dir: std::path::PathBuf,
+    /// File name prefix: `decisions` or `payouts`.
+    prefix: &'static str,
     day: i64,
     file: Option<io::BufWriter<File>>,
 }
@@ -272,7 +288,7 @@ impl DecisionLog {
         if self.file.is_none() || day != self.day {
             self.day = day;
             let _ = std::fs::create_dir_all(&self.dir);
-            let path = self.dir.join(format!("decisions-{}.jsonl", ymd(day)));
+            let path = self.dir.join(format!("{}-{}.jsonl", self.prefix, ymd(day)));
             self.file = OpenOptions::new().create(true).append(true).open(path).ok().map(io::BufWriter::new);
         }
         if let Some(f) = &mut self.file {
@@ -385,7 +401,10 @@ fn order_result(row: &[String]) -> Option<Input> {
     let request_id = row.get(1).filter(|id| !id.is_empty())?.clone();
     let result = match row.first()?.as_str() {
         "failed" => OrderResult::Failed { too_big: row[2.min(row.len())..].iter().any(|e| e.contains("IncorrectMaxAmount")) },
-        "closed" => OrderResult::Closed { profit: row.get(3)?.parse::<f64>().ok().filter(|p| p.is_finite())? },
+        "closed" => OrderResult::Closed {
+            profit: row.get(3)?.parse::<f64>().ok().filter(|p| p.is_finite())?,
+            close_price: row.get(4).and_then(|p| p.parse::<f64>().ok()).filter(|p| p.is_finite() && *p > 0.0),
+        },
         _ => return None,
     };
     Some(Input::OrderResult { request_id, result })
@@ -719,6 +738,10 @@ struct Hub {
     po_saved: VecDeque<String>,
     po_file: Option<File>,
     log: Option<DecisionLog>,
+    /// Every change in the broker's asset table, so time spent at each payout can be measured.
+    payout_log: Option<DecisionLog>,
+    /// The last payout and open flag logged per asset.
+    last_payouts: HashMap<String, (f64, bool)>,
     /// Latest extension report per page (keyed by its URL), with when it arrived.
     diag: Vec<(String, i64, String)>,
     balance: f64,
@@ -736,7 +759,8 @@ impl Hub {
         let mut journal_file = None;
         let mut po_saved = VecDeque::new();
         let mut po_file = None;
-        let log = logs_dir(&cfg.journal).map(|dir| DecisionLog { dir, day: 0, file: None });
+        let log = logs_dir(&cfg.journal).map(|dir| DecisionLog { dir, prefix: "decisions", day: 0, file: None });
+        let payout_log = logs_dir(&cfg.journal).map(|dir| DecisionLog { dir, prefix: "payouts", day: 0, file: None });
         if let Some(path) = &cfg.journal {
             let path = std::path::Path::new(path).with_file_name("pocket-option-orders.jsonl");
             if let Ok(f) = File::open(&path) {
@@ -791,6 +815,8 @@ impl Hub {
             po_saved,
             po_file,
             log,
+            payout_log,
+            last_payouts: HashMap::new(),
             diag: Vec::new(),
             signals: 0,
             lat: Histogram::default(),
@@ -827,6 +853,7 @@ impl Hub {
                         }
                     }
                     Msg::Market(rows) => {
+                        self.log_payouts(&rows);
                         self.market = market_json(rows);
                         out.push(format!(r#"{{"type":"market","market":{}}}"#, self.market));
                     }
@@ -983,6 +1010,7 @@ impl Hub {
                 entry,
                 ns,
                 records,
+                log,
             } => {
                 if self.candles.len() == MAX_CANDLES {
                     self.candles.pop_front();
@@ -993,26 +1021,10 @@ impl Hub {
                 }
                 self.lat.record(Duration::from_nanos(ns));
                 self.signals += sig.side.is_some() as u32;
-                self.signal = self.signal_json(&sig, candle.slot);
-                if let Some(log) = &mut self.log {
-                    let t = candle.slot * self.period_ms;
-                    let bases: Vec<String> = sig.bases.iter().map(i8::to_string).collect();
-                    let line = format!(
-                        r#"{{"type":"candle","t":{t},"asset":"{}","tf":{},"o":{},"h":{},"l":{},"c":{},"ticks":{},"signal":{},"bases":[{}],"traded":{},"entry":{},"ns":{ns},"status":{}}}"#,
-                        escape(&self.asset),
-                        self.period_ms / 1000,
-                        num(candle.open),
-                        num(candle.high),
-                        num(candle.low),
-                        num(candle.close),
-                        candle.ticks,
-                        self.signal,
-                        bases.join(","),
-                        entry.is_some(),
-                        entry.map_or("null".into(), |(p, _)| num(p)),
-                        self.status,
-                    );
-                    log.write(t, &line);
+                self.signal = self.signal_json(&sig, candle.slot, self.period_ms);
+                if log {
+                    let (asset, period_ms) = (self.asset.clone(), self.period_ms);
+                    self.log_candle(&asset, period_ms, &candle, &sig, entry.map(|(p, _)| p), ns);
                 }
                 self.preview = "null".into();
                 if let (Some((price, slot)), Some(side), Some(pick)) = (entry, sig.side, sig.best) {
@@ -1119,7 +1131,7 @@ impl Hub {
                 let previous = std::mem::take(&mut self.status);
                 self.auto = st.auto;
                 self.status = format!(
-                    r#"{{"mode":"{}","paused":{},"lossLimit":{},"realPnl":{},"stopReason":{},"stake":{},"stakePct":{},"baseAmount":{},"payout":{},"open":{},"canTrade":{},"minPayout":{},"nextStake":{},"canAfford":{},"step":{},"steps":{},"mult":{},"z":{},"trackZ":{},"trackMin":{},"frequency":{},"awake":"{}","awakeOk":{},"auto":{},"autoPairs":{},"heldOn":{},"autoList":[{}],"balance":{},"startBalance":{},"sync":{},"poDemo":{},"poReal":{}}}"#,
+                    r#"{{"mode":"{}","paused":{},"lossLimit":{},"realPnl":{},"stopReason":{},"stake":{},"stakePct":{},"baseAmount":{},"payout":{},"open":{},"canTrade":{},"minPayout":{},"nextStake":{},"canAfford":{},"step":{},"resumedStep":{},"steps":{},"mult":{},"z":{},"trackZ":{},"trackMin":{},"frequency":{},"awake":"{}","awakeOk":{},"auto":{},"autoPairs":{},"heldOn":{},"autoList":[{}],"balance":{},"startBalance":{},"sync":{},"poDemo":{},"poReal":{}}}"#,
                     st.mode.name(),
                     st.paused,
                     num(st.loss_limit),
@@ -1135,6 +1147,7 @@ impl Hub {
                     num(st.next_stake),
                     st.can_afford,
                     st.step,
+                    st.resumed_step.map_or("null".into(), |s| s.to_string()),
                     st.steps,
                     num(st.mult),
                     num(st.z),
@@ -1162,8 +1175,12 @@ impl Hub {
                 Some(format!(r#"{{"type":"status","status":{}}}"#, self.status))
             }
             Event::Preview { slot, sig } => {
-                self.preview = format!(r#"{{"slot":{slot},"signal":{}}}"#, self.signal_json(&sig, slot));
+                self.preview = format!(r#"{{"slot":{slot},"signal":{}}}"#, self.signal_json(&sig, slot, self.period_ms));
                 Some(format!(r#"{{"type":"preview","preview":{}}}"#, self.preview))
+            }
+            Event::BackgroundClosed { asset, period_ms, candle, sig, entry, ns } => {
+                self.log_candle(&asset, period_ms, &candle, &sig, entry, ns);
+                None
             }
             Event::Settled {
                 s,
@@ -1197,7 +1214,61 @@ impl Hub {
         }
     }
 
-    fn signal_json(&self, sig: &Signal, slot: i64) -> String {
+    /// One decision-log row per closed candle: the candle, every base signal,
+    /// the chosen rule and its record, whether it traded, and the settings at the time.
+    fn log_candle(&mut self, asset: &str, period_ms: i64, candle: &Candle, sig: &Signal, entry: Option<f64>, ns: u64) {
+        let Some(log) = &mut self.log else { return };
+        let t = candle.slot * period_ms;
+        let bases: Vec<String> = sig.bases.iter().map(i8::to_string).collect();
+        let signal = if period_ms == self.period_ms && asset == self.asset { self.signal.clone() } else { String::new() };
+        let line = format!(
+            r#"{{"type":"candle","t":{t},"asset":"{}","tf":{},"o":{},"h":{},"l":{},"c":{},"ticks":{},"signal":{},"bases":[{}],"traded":{},"entry":{},"ns":{ns},"status":{}}}"#,
+            escape(asset),
+            period_ms / 1000,
+            num(candle.open),
+            num(candle.high),
+            num(candle.low),
+            num(candle.close),
+            candle.ticks,
+            if signal.is_empty() { signal_json_for(sig, candle.slot, period_ms) } else { signal },
+            bases.join(","),
+            entry.is_some(),
+            entry.map_or("null".into(), num),
+            self.status,
+        );
+        log.write(t, &line);
+    }
+
+    /// Appends the rows of the asset table that changed since the last one.
+    fn log_payouts(&mut self, rows: &[MarketRow]) {
+        let Some(log) = &mut self.payout_log else { return };
+        let t = now_ms();
+        for r in rows {
+            let v = (r.payout, r.open);
+            if self.last_payouts.get(&r.asset) == Some(&v) {
+                continue;
+            }
+            self.last_payouts.insert(r.asset.clone(), v);
+            log.write(
+                t,
+                &format!(
+                    r#"{{"t":{t},"asset":"{}","payout":{},"open":{},"kind":"{}"}}"#,
+                    escape(&r.asset),
+                    num(r.payout),
+                    r.open,
+                    escape(&r.kind)
+                ),
+            );
+        }
+    }
+
+    fn signal_json(&self, sig: &Signal, slot: i64, period_ms: i64) -> String {
+        signal_json_for(sig, slot, period_ms)
+    }
+}
+
+fn signal_json_for(sig: &Signal, slot: i64, period_ms: i64) -> String {
+    {
         let side = sig.side.map_or("null".into(), |s| format!("\"{}\"", side_name(s)));
         let best = sig.best.map_or("null".into(), |b| {
             format!(
@@ -1211,7 +1282,7 @@ impl Hub {
         });
         format!(
             r#"{{"time":{},"side":{side},"hold":{},"track":{},"best":{best},"voting":{},"learning":{},"rsi":{},"z":{}}}"#,
-            slot * self.period_ms,
+            slot * period_ms,
             sig.hold.map_or("null".into(), |h| format!("\"{}\"", h.name())),
             track_json(&sig.track),
             sig.voting,
@@ -1220,15 +1291,21 @@ impl Hub {
             num(sig.z),
         )
     }
+}
 
+fn outcome_name(o: Outcome) -> &'static str {
+    match o {
+        Outcome::Win => "WIN",
+        Outcome::Loss => "LOSS",
+        Outcome::Tie => "TIE",
+    }
+}
+
+impl Hub {
     fn trade_json(&self, s: &Settlement, rule: Option<Pick>, asset: &str, period_ms: i64) -> String {
-        let outcome = match s.outcome {
-            Outcome::Win => "WIN",
-            Outcome::Loss => "LOSS",
-            Outcome::Tie => "TIE",
-        };
+        let outcome = outcome_name(s.outcome);
         format!(
-            r#"{{"session":{},"asset":"{}","tf":{},"source":"{}","time":{},"side":"{}","entry":{},"exit":{},"outcome":"{outcome}","pnl":{},"stake":{},"step":{},"payout":{},"rule":{},"rate":{}}}"#,
+            r#"{{"session":{},"asset":"{}","tf":{},"source":"{}","time":{},"side":"{}","entry":{},"exit":{},"outcome":"{outcome}","pnl":{},"stake":{},"step":{},"payout":{},"rule":{},"rate":{},"poExit":{},"poOutcome":{},"dropped":{}}}"#,
             self.session,
             escape(asset),
             period_ms / 1000,
@@ -1243,6 +1320,9 @@ impl Hub {
             num(s.trade.payout),
             rule.map_or("null".into(), |p| format!("\"{}\"", rule_name(p.expert))),
             rule.map_or("null".into(), |p| num(p.rate)),
+            s.po_exit.map_or("null".into(), num),
+            s.po_outcome.map_or("null".into(), |o| format!("\"{}\"", outcome_name(o))),
+            s.dropped,
         )
     }
 
