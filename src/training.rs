@@ -14,12 +14,13 @@ use std::path::Path;
 
 use crate::candle::{Aggregator, Candle};
 use crate::feed::Tick;
-use crate::strategy::{BASES, EXPERTS, Engine, Params, Record, RuleScore, Signal, Track};
+use crate::strategy::{BASES, BUCKETS, Buckets, EXPERTS, Engine, Params, Record, RuleScore, Signal, Track};
 
 /// Timeframes every pair learns, matching the app's timeframe buttons.
 pub const TIMEFRAMES_MS: [i64; 6] = [15_000, 30_000, 60_000, 120_000, 300_000, 900_000];
 
-const HEADER: &str = "# daytrade-assist training v1";
+const HEADER_V1: &str = "# daytrade-assist training v1";
+const HEADER: &str = "# daytrade-assist training v2";
 
 /// What one learner knew after the candle at `slot` closed.
 #[derive(Clone, Copy, Debug)]
@@ -29,6 +30,10 @@ pub struct Saved {
     pub records: [Record; EXPERTS],
     /// The engine's own picks; `None` in training saved before it was kept.
     pub track: Option<Record>,
+    /// Each rule's votes split in two; `None` in training saved before the split proof (v1).
+    pub halves: Option<[[Record; EXPERTS]; 2]>,
+    /// The calibration panel; `None` in v1 training.
+    pub buckets: Option<Buckets>,
 }
 
 /// One pair's rules on one timeframe.
@@ -72,7 +77,7 @@ impl Learner {
     fn merge(&mut self) {
         if let Some(s) = self.pending.take() {
             if s.candles >= self.engine.candles() {
-                self.engine.restore(s.records, s.candles, s.track);
+                self.engine.restore(s.records, s.candles, s.track, s.halves, s.buckets);
             }
         }
     }
@@ -88,6 +93,8 @@ impl Learner {
             candles: self.engine.candles(),
             records: *self.engine.records(),
             track: Some(self.engine.track_record()),
+            halves: Some(*self.engine.halves()),
+            buckets: Some(*self.engine.buckets()),
         })
     }
 
@@ -100,7 +107,7 @@ impl Learner {
     pub fn standing(&self) -> (Option<RuleScore>, Track, bool) {
         let mut e = self.engine;
         if let Some(s) = self.pending.filter(|s| s.candles >= e.candles()) {
-            e.restore(s.records, s.candles, s.track);
+            e.restore(s.records, s.candles, s.track, s.halves, s.buckets);
         }
         (e.strongest(), e.track(), e.proven())
     }
@@ -109,17 +116,26 @@ impl Learner {
 pub type Store = HashMap<(String, i64), Saved>;
 
 /// Reads saved training. A missing file, or one written for a different set of
-/// rules, gives an empty store.
+/// rules, gives an empty store. A v1 file (before the split proof) is
+/// migrated: each rule's record is copied into both halves.
 pub fn load(path: &Path) -> Store {
     let mut store = Store::new();
     let Ok(file) = File::open(path) else { return store };
     let mut lines = BufReader::new(file).lines().map_while(Result::ok);
-    if lines.next().as_deref() != Some(&header()) {
+    let first = lines.next().unwrap_or_default();
+    let v1 = first == format!("{HEADER_V1} {}", BASES.join("|"));
+    if first != header() && !v1 {
         eprintln!("{}: saved for a different set of rules, starting training afresh", path.display());
         return store;
     }
+    if v1 {
+        eprintln!(
+            "{}: training saved before the split-sample proof; each rule's record is copied into both halves, which then diverge as new votes come in",
+            path.display()
+        );
+    }
     for line in lines {
-        if let Some((key, saved)) = parse(&line) {
+        if let Some((key, saved)) = if v1 { parse_v1(&line) } else { parse(&line) } {
             store.insert(key, saved);
         }
     }
@@ -136,9 +152,15 @@ pub fn save(path: &Path, store: &Store) -> io::Result<()> {
     for key in keys {
         let s = &store[key];
         write!(w, "{}\t{}\t{}\t{}", key.0, key.1, s.slot, s.candles)?;
-        for r in s.records.iter().chain(&s.track) {
-            write!(w, "\t{} {} {} {}", r.recent_wins(), r.weight(), r.wins, r.total)?;
+        let halves = s.halves.unwrap_or([s.records, s.records]);
+        for (i, r) in s.records.iter().enumerate() {
+            write!(w, "\t{}", fields(&[*r, halves[0][i], halves[1][i]]))?;
         }
+        let track = s.track.unwrap_or_default();
+        write!(w, "\t{}", fields(&[track]))?;
+        let b = s.buckets.unwrap_or_default();
+        let all: Vec<Record> = b.claimed.iter().chain(&b.track).copied().collect();
+        write!(w, "\t{}", fields(&all))?;
         writeln!(w)?;
     }
     w.flush()?;
@@ -151,8 +173,17 @@ fn header() -> String {
     format!("{HEADER} {}", BASES.join("|"))
 }
 
-/// `asset  period_ms  slot  candles  (w n wins total) × EXPERTS  [track]`, tab-separated.
-/// The track record comes last, so training saved before it existed still loads.
+/// Records as `w n wins total` groups, space-separated.
+fn fields(records: &[Record]) -> String {
+    records
+        .iter()
+        .map(|r| format!("{} {} {} {}", r.recent_wins(), r.weight(), r.wins, r.total))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// v2: `asset  period_ms  slot  candles  (whole half-a half-b) × EXPERTS  track  buckets`,
+/// tab-separated, each record `w n wins total`. The buckets field is optional.
 fn parse(line: &str) -> Option<((String, i64), Saved)> {
     let mut f = line.split('\t');
     let asset = f.next().filter(|a| !a.is_empty())?.to_owned();
@@ -160,26 +191,61 @@ fn parse(line: &str) -> Option<((String, i64), Saved)> {
     let slot = f.next()?.parse().ok()?;
     let candles = f.next()?.parse().ok()?;
     let mut records = [Record::default(); EXPERTS];
-    for r in &mut records {
-        *r = record(f.next()?)?;
+    let mut halves = [[Record::default(); EXPERTS]; 2];
+    for i in 0..EXPERTS {
+        let r = parse_records(f.next()?, 3)?;
+        records[i] = r[0];
+        halves[0][i] = r[1];
+        halves[1][i] = r[2];
     }
-    let track = match f.next() {
-        Some(field) => Some(record(field)?),
+    let track = parse_records(f.next()?, 1)?[0];
+    let buckets = match f.next() {
+        Some(field) => {
+            let r = parse_records(field, 2 * BUCKETS)?;
+            let mut b = Buckets::default();
+            b.claimed.copy_from_slice(&r[..BUCKETS]);
+            b.track.copy_from_slice(&r[BUCKETS..]);
+            Some(b)
+        }
         None => None,
     };
-    f.next().is_none().then_some(((asset, period_ms), Saved { slot, candles, records, track }))
+    let saved = Saved { slot, candles, records, track: Some(track), halves: Some(halves), buckets };
+    f.next().is_none().then_some(((asset, period_ms), saved))
 }
 
-/// `w n wins total`
-fn record(field: &str) -> Option<Record> {
-    let mut v = field.split(' ');
-    let w: f64 = v.next()?.parse().ok()?;
-    let n: f64 = v.next()?.parse().ok()?;
-    if !(w.is_finite() && n.is_finite() && (0.0..=n).contains(&w)) {
-        return None;
+/// v1: `asset  period_ms  slot  candles  (w n wins total) × EXPERTS  [track]`, tab-separated.
+/// The track record came last, so training saved before it existed still loads.
+fn parse_v1(line: &str) -> Option<((String, i64), Saved)> {
+    let mut f = line.split('\t');
+    let asset = f.next().filter(|a| !a.is_empty())?.to_owned();
+    let period_ms = f.next()?.parse().ok()?;
+    let slot = f.next()?.parse().ok()?;
+    let candles = f.next()?.parse().ok()?;
+    let mut records = [Record::default(); EXPERTS];
+    for r in &mut records {
+        *r = parse_records(f.next()?, 1)?[0];
     }
-    let r = Record::from_parts(w, n, v.next()?.parse().ok()?, v.next()?.parse().ok()?);
-    v.next().is_none().then_some(r)
+    let track = match f.next() {
+        Some(field) => Some(parse_records(field, 1)?[0]),
+        None => None,
+    };
+    let saved = Saved { slot, candles, records, track, halves: None, buckets: None };
+    f.next().is_none().then_some(((asset, period_ms), saved))
+}
+
+/// Exactly `n` records of `w n wins total`, space-separated.
+fn parse_records(field: &str, n: usize) -> Option<Vec<Record>> {
+    let mut v = field.split(' ');
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let w: f64 = v.next()?.parse().ok()?;
+        let n: f64 = v.next()?.parse().ok()?;
+        if !(w.is_finite() && n.is_finite() && (0.0..=n).contains(&w)) {
+            return None;
+        }
+        out.push(Record::from_parts(w, n, v.next()?.parse().ok()?, v.next()?.parse().ok()?));
+    }
+    v.next().is_none().then_some(out)
 }
 
 #[cfg(test)]
@@ -255,8 +321,9 @@ mod tests {
 
     #[test]
     fn round_trips_through_the_file() {
-        let mut l = fresh(None);
-        learn(&mut l, &ticks(0, 3000));
+        // Raw win rates qualify rules more readily, so the track record and the panel get picks to save.
+        let mut l = Learner::new(15_000, Params { z: 0.0, ..Params::default() }, 0.52, None);
+        learn(&mut l, &ticks(0, 6000));
         let mut store = Store::new();
         store.insert(("EURUSD_otc".into(), 15_000), l.snapshot().unwrap());
         let dir = std::env::temp_dir().join(format!("da-training-{}", std::process::id()));
@@ -268,28 +335,64 @@ mod tests {
         let (a, b) = (&store[&("EURUSD_otc".into(), 15_000)], &back[&("EURUSD_otc".into(), 15_000)]);
         assert_eq!((a.slot, a.candles), (b.slot, b.candles));
         assert!(a.track.unwrap().total > 0);
+        let same = |x: &Record, y: &Record| assert_eq!((x.recent_wins(), x.weight(), x.wins, x.total), (y.recent_wins(), y.weight(), y.wins, y.total));
         for (x, y) in a.records.iter().chain(&a.track).zip(b.records.iter().chain(&b.track)) {
-            assert_eq!((x.recent_wins(), x.weight(), x.wins, x.total), (y.recent_wins(), y.weight(), y.wins, y.total));
+            same(x, y);
+        }
+        let (ha, hb) = (a.halves.unwrap(), b.halves.unwrap());
+        assert!(ha[0][0].total > 0 && ha[1][0].total > 0);
+        for h in 0..2 {
+            for i in 0..EXPERTS {
+                same(&ha[h][i], &hb[h][i]);
+            }
+        }
+        let (ba, bb) = (a.buckets.unwrap(), b.buckets.unwrap());
+        assert!(ba.claimed.iter().map(|r| r.total).sum::<u32>() > 0);
+        for (x, y) in ba.claimed.iter().chain(&ba.track).zip(bb.claimed.iter().chain(&bb.track)) {
+            same(x, y);
         }
     }
 
     #[test]
     fn loads_training_saved_before_the_track_record() {
         let rule = "\t1 2 1 2".repeat(EXPERTS);
-        let (_, old) = parse(&format!("EURUSD_otc\t60000\t5\t9{rule}")).unwrap();
-        assert!(old.track.is_none());
-        let (_, new) = parse(&format!("EURUSD_otc\t60000\t5\t9{rule}\t3 4 3 4")).unwrap();
+        let (_, old) = parse_v1(&format!("EURUSD_otc\t60000\t5\t9{rule}")).unwrap();
+        assert!(old.track.is_none() && old.halves.is_none() && old.buckets.is_none());
+        let (_, new) = parse_v1(&format!("EURUSD_otc\t60000\t5\t9{rule}\t3 4 3 4")).unwrap();
         assert_eq!(new.track.unwrap().total, 4);
-        assert!(parse(&format!("EURUSD_otc\t60000\t5\t9{rule}\t3 4 3 4\t1 1 1 1")).is_none());
+        assert!(parse_v1(&format!("EURUSD_otc\t60000\t5\t9{rule}\t3 4 3 4\t1 1 1 1")).is_none());
+    }
+
+    #[test]
+    fn migrates_a_v1_file_into_both_halves() {
+        let dir = std::env::temp_dir().join(format!("da-training-v1-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("training.txt");
+        let rule = "\t3 5 3 5".repeat(EXPERTS);
+        fs::write(&path, format!("# daytrade-assist training v1 {}\nEURUSD_otc\t60000\t5\t9{rule}\t3 4 3 4\n", BASES.join("|"))).unwrap();
+        let store = load(&path);
+        let s = &store[&("EURUSD_otc".into(), 60_000)];
+        assert!(s.halves.is_none());
+        let mut e = Engine::new(Params::default(), 0.52);
+        e.restore(s.records, s.candles, s.track, s.halves, s.buckets);
+        assert_eq!((e.halves()[0][0].total, e.halves()[1][0].total), (5, 5));
+        // Saved again, it is a v2 file with explicit halves.
+        save(&path, &store).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().starts_with(HEADER));
+        assert!(load(&path)[&("EURUSD_otc".into(), 60_000)].halves.is_some());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn ignores_files_for_other_rules_and_bad_lines() {
         assert!(parse("EURUSD\t60000\t1\t2\t0.5 1 1 1").is_none());
+        assert!(parse_v1("EURUSD\t60000\t1\t2\t0.5 1 1 1").is_none());
         let dir = std::env::temp_dir().join(format!("da-training-old-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("training.txt");
         fs::write(&path, "# daytrade-assist training v1 some|other|rules\n").unwrap();
+        assert!(load(&path).is_empty());
+        fs::write(&path, "# daytrade-assist training v2 some|other|rules\n").unwrap();
         assert!(load(&path).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }

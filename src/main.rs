@@ -1,6 +1,7 @@
 #[cfg(feature = "app")]
 mod app;
 mod bridge;
+mod calibration;
 mod candle;
 mod clock;
 mod feed;
@@ -23,6 +24,7 @@ use std::sync::mpsc::{self, SyncSender};
 use std::thread;
 
 use feed::{Input, Registry, SimParams, read_backfill, spawn_lines, spawn_sim};
+use calibration::TickStats;
 use power::Awake;
 use session::{MAX_TICKS, Session, log_file_name};
 use strategy::Params;
@@ -44,6 +46,8 @@ SOURCES:
     replay <FILE>       Replay ticks from a file
     stdin               Read ticks from stdin
     tcp <ADDR>          Listen on ADDR (e.g. 127.0.0.1:7000) and read ticks from one client
+    calibrate           Measure what the rules reach by luck on random walks matched to each
+                        saved pair, and write calibration.txt (the bar live trading must clear)
 
     Tick lines are `price`, `timestamp,price` or `asset,timestamp,price`
     (unix seconds or ms).
@@ -90,6 +94,13 @@ OPTIONS:
     --track-min <N>     Picks the bot's own track record needs before it trades;
                         0 trades on the rules alone                     [default: 40]
     --track-half-life <N>  Picks until an old pick counts half in that record [default: 300]
+    --no-split-proof    Don't require both halves of a rule's votes to clear the bar on their own
+    --no-calibration    Rules need only beat break-even, ignoring calibration.txt
+
+  calibrate:
+    --runs <N>          Random walks per pair and timeframe [default: 200]
+    --candles <N>       Candles per walk                    [default: 3000]
+    --seed <N>          [default: 1]
 
   sim:
     --minutes <N>       [default: 600]    --seed <N>       [default: 1]
@@ -108,6 +119,7 @@ enum Source {
     Replay(String),
     Stdin,
     Tcp(String),
+    Calibrate,
 }
 
 pub struct Config {
@@ -143,6 +155,10 @@ pub struct Config {
     pub auto: bool,
     /// Don't resume the multiplier step saved by the last session.
     pub fresh_run: bool,
+    /// Ignore calibration.txt: rules need only beat break-even, as before.
+    pub no_calibration: bool,
+    pub calibration_runs: u32,
+    pub calibration_candles: u32,
     demo: bool,
     window: bool,
     sim: SimParams,
@@ -172,12 +188,14 @@ fn parse_args() -> Result<Config, String> {
             Some("replay") => Source::Replay(args.next().ok_or("replay needs a file")?),
             Some("stdin") => Source::Stdin,
             Some("tcp") => Source::Tcp(args.next().ok_or("tcp needs an address")?),
+            Some("calibrate") => Source::Calibrate,
             Some("-h" | "--help") => return Err(String::new()),
             Some(other) => return Err(format!("unknown source `{other}`")),
             None => unreachable!(),
         },
     };
     let bridged = matches!(source, Source::App | Source::Pocket);
+    let has_data = bridged || source == Source::Calibrate;
     let source_is_app = source == Source::App;
     let mut cfg = Config {
         quiet: source == Source::App,
@@ -196,7 +214,7 @@ fn parse_args() -> Result<Config, String> {
         color: io::stdout().is_terminal(),
         asset: None,
         period_ms: 60_000,
-        data_dir: bridged.then(default_data_dir),
+        data_dir: has_data.then(default_data_dir),
         martingale_steps: 4,
         martingale_mult: 2.1,
         chain_risk: 0.0,
@@ -210,6 +228,9 @@ fn parse_args() -> Result<Config, String> {
         awake: Awake::Off,
         auto: false,
         fresh_run: false,
+        no_calibration: false,
+        calibration_runs: 200,
+        calibration_candles: 3000,
         demo: source_is_app,
         window: true,
         sim: SimParams {
@@ -221,6 +242,7 @@ fn parse_args() -> Result<Config, String> {
             vol: 0.0002,
             revert: 0.0,
             realtime: false,
+            start_ms: 0,
         },
     };
 
@@ -293,6 +315,10 @@ fn parse_args() -> Result<Config, String> {
             "--browser" => cfg.window = false,
             "--auto" => cfg.auto = true,
             "--fresh-run" => cfg.fresh_run = true,
+            "--no-calibration" => cfg.no_calibration = true,
+            "--no-split-proof" => cfg.params.split_proof = false,
+            "--runs" => num!(cfg.calibration_runs),
+            "--candles" => num!(cfg.calibration_candles),
             "--keep-awake" => cfg.awake = Awake::Display,
             "-h" | "--help" => return Err(String::new()),
             _ => return Err(format!("unknown option `{flag}`")),
@@ -379,10 +405,59 @@ fn main() -> ExitCode {
     }
 }
 
+/// `daytrade-assist calibrate`: null walks matched to every saved pair, then the file.
+fn calibrate(cfg: &Config) -> io::Result<()> {
+    let dir = cfg.data_dir.clone().unwrap_or_else(default_data_dir);
+    let registry = Registry::default();
+    let mut profiles = vec![TickStats::default_profile()];
+    if let Ok(entries) = fs::read_dir(dir.join("ticks")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "csv") {
+                continue;
+            }
+            for (id, ticks) in read_backfill(BufReader::new(File::open(&path)?), None, &registry) {
+                if let Some(p) = TickStats::of(&registry.name(id), &ticks) {
+                    profiles.push(p);
+                }
+            }
+        }
+    }
+    profiles.sort_by(|a, b| a.pair.cmp(&b.pair));
+    eprintln!(
+        "calibrating {} profiles on {} timeframes: {} random walks of {} candles each ({})",
+        profiles.len(),
+        training::TIMEFRAMES_MS.len(),
+        cfg.calibration_runs,
+        cfg.calibration_candles,
+        calibration::signature(&cfg.params)
+    );
+    for p in &profiles {
+        eprintln!("  {}: a tick every {} ms, volatility {:.5} per minute", p.pair, p.step_ms, p.vol);
+    }
+    let cal = calibration::run(&cfg.params, &profiles, &training::TIMEFRAMES_MS, cfg.calibration_runs, cfg.calibration_candles, cfg.sim.seed, |line| {
+        eprintln!("  {line}");
+    });
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(calibration::FILE);
+    cal.save(&path)?;
+    let mut out = io::stdout().lock();
+    writeln!(out, "{}% bars on random walks (what a rule's and the track record's lower bounds reach by luck):", (calibration::QUANTILE * 100.0) as u32)?;
+    writeln!(out, "{:<8} {:<14} {:>4} {:>8} {:>8} {:>9}", "tf", "pair", "z", "rule", "track", "samples")?;
+    for ((pair, tf, z), r) in cal.rows() {
+        writeln!(out, "{:<8} {:<14} {:>4} {:>8.4} {:>8.4} {:>9}", session::tf_label(tf), pair, z, r.rule, r.track, r.samples)?;
+    }
+    writeln!(out, "written to {}", path.display())?;
+    Ok(())
+}
+
 fn run(cfg: &'static Config) -> io::Result<()> {
     #[cfg(windows)]
     if cfg.source == Source::App {
         hide_own_console();
+    }
+    if cfg.source == Source::Calibrate {
+        return calibrate(cfg);
     }
     let registry = Arc::new(Registry::default());
     let (tx, rx) = mpsc::sync_channel::<Input>(1 << 16);
@@ -402,6 +477,7 @@ fn run(cfg: &'static Config) -> io::Result<()> {
     let path = |p: &Path| p.to_string_lossy().into_owned();
 
     let mut session = Session::new(cfg, registry.clone())?;
+    session.tx = Some(tx.clone());
     let mut url = None;
     if let Some(addr) = &cfg.ui {
         let journal = cfg.journal.clone().unwrap_or_else(|| {
@@ -468,6 +544,7 @@ fn run(cfg: &'static Config) -> io::Result<()> {
                         vol: 0.0002,
                         revert,
                         realtime: true,
+                        start_ms: 0,
                     };
                     spawn_sim(p, registry.id(name), tx.clone(), false);
                 }
@@ -486,6 +563,7 @@ fn run(cfg: &'static Config) -> io::Result<()> {
             spawn_lines(BufReader::new(io::stdin()), default_asset(), registry.clone(), tx.clone());
             finite = 1;
         }
+        Source::Calibrate => unreachable!(),
         Source::Tcp(addr) => {
             let listener = TcpListener::bind(addr)?;
             eprintln!("listening on {addr}, waiting for a tick feed…");

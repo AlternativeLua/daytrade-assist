@@ -17,7 +17,7 @@ use crate::feed::{AssetCache, Input, OrderResult, Registry, SettingsChange, Tick
 use crate::latency::Histogram;
 use crate::paper::{ChainPair, Outcome, Settlement, Trade};
 use crate::power::Awake;
-use crate::strategy::{EXPERTS, Frequency, Pick, Record, RuleScore, Side, Signal, Track, expert_name};
+use crate::strategy::{BUCKETS, Buckets, EXPERTS, Frequency, Pick, Record, RuleScore, Side, Signal, Track, claimed_bucket_edge, expert_name, track_bucket_edge};
 
 const INDEX: &str = include_str!("../ui/index.html");
 const MAX_CANDLES: usize = 3000;
@@ -73,8 +73,11 @@ pub struct TrainingRow {
     pub best: Option<RuleScore>,
     /// The engine's own picks on this pair and timeframe.
     pub track: Track,
-    /// Whether that track record beats break-even, so the pair would be traded.
+    /// Whether that track record beats its bar, so the pair would be traded.
     pub proven: bool,
+    /// What a rule's lower bound and the track record's lower bound must beat here.
+    pub need: f64,
+    pub track_need: f64,
 }
 
 pub enum Event {
@@ -106,6 +109,7 @@ pub enum Event {
         records: [Record; EXPERTS],
         /// Whether to write its decision-log row here (auto mode logs it with the trade decision instead).
         log: bool,
+        buckets: Buckets,
     },
     Preview {
         slot: i64,
@@ -120,6 +124,7 @@ pub enum Event {
         sig: Signal,
         entry: Option<f64>,
         ns: u64,
+        buckets: Buckets,
     },
     Settled {
         s: Settlement,
@@ -135,6 +140,8 @@ pub enum Event {
         rows: Vec<TrainingRow>,
         saved_at: Option<i64>,
         file: Option<String>,
+        /// The calibration in use, or why there is none.
+        calibration: String,
     },
     Status(Status),
     /// The paper account started over at this balance.
@@ -1030,6 +1037,7 @@ impl Hub {
                 ns,
                 records,
                 log,
+                buckets,
             } => {
                 if self.candles.len() == MAX_CANDLES {
                     self.candles.pop_front();
@@ -1040,10 +1048,10 @@ impl Hub {
                 }
                 self.lat.record(Duration::from_nanos(ns));
                 self.signals += sig.side.is_some() as u32;
-                self.signal = self.signal_json(&sig, candle.slot, self.period_ms);
+                self.signal = signal_json_for(&sig, candle.slot, self.period_ms, Some(&buckets));
                 if log {
                     let (asset, period_ms) = (self.asset.clone(), self.period_ms);
-                    self.log_candle(&asset, period_ms, &candle, &sig, entry.map(|(p, _)| p), ns);
+                    self.log_candle(&asset, period_ms, &candle, &sig, entry.map(|(p, _)| p), ns, Some(&buckets));
                 }
                 self.preview = "null".into();
                 if let (Some((price, slot)), Some(side), Some(pick)) = (entry, sig.side, sig.best) {
@@ -1109,13 +1117,14 @@ impl Hub {
                 }
                 Some(format!(r#"{{"type":"open","open":{}}}"#, self.open))
             }
-            Event::Training { rows, saved_at, file } => {
+            Event::Training { rows, saved_at, file, calibration } => {
                 let mut s = String::new();
                 let _ = write!(
                     s,
-                    r#"{{"savedAt":{},"file":{},"rows":["#,
+                    r#"{{"savedAt":{},"file":{},"calibration":"{}","rows":["#,
                     saved_at.map_or("null".into(), |t| t.to_string()),
                     file.map_or("null".into(), |f| format!("\"{}\"", escape(&f))),
+                    escape(&calibration),
                 );
                 join(
                     &mut s,
@@ -1130,12 +1139,14 @@ impl Hub {
                             )
                         });
                         format!(
-                            r#"{{"asset":"{}","tf":{},"candles":{},"best":{best},"track":{},"proven":{}}}"#,
+                            r#"{{"asset":"{}","tf":{},"candles":{},"best":{best},"track":{},"proven":{},"need":{},"trackNeed":{}}}"#,
                             escape(&r.asset),
                             r.period_ms / 1000,
                             r.candles,
                             track_json(&r.track),
-                            r.proven
+                            r.proven,
+                            num(r.need),
+                            num(r.track_need)
                         )
                     }),
                 );
@@ -1207,8 +1218,8 @@ impl Hub {
                 self.preview = format!(r#"{{"slot":{slot},"signal":{}}}"#, self.signal_json(&sig, slot, self.period_ms));
                 Some(format!(r#"{{"type":"preview","preview":{}}}"#, self.preview))
             }
-            Event::BackgroundClosed { asset, period_ms, candle, sig, entry, ns } => {
-                self.log_candle(&asset, period_ms, &candle, &sig, entry, ns);
+            Event::BackgroundClosed { asset, period_ms, candle, sig, entry, ns, buckets } => {
+                self.log_candle(&asset, period_ms, &candle, &sig, entry, ns, Some(&buckets));
                 None
             }
             Event::Settled {
@@ -1245,7 +1256,7 @@ impl Hub {
 
     /// One decision-log row per closed candle: the candle, every base signal,
     /// the chosen rule and its record, whether it traded, and the settings at the time.
-    fn log_candle(&mut self, asset: &str, period_ms: i64, candle: &Candle, sig: &Signal, entry: Option<f64>, ns: u64) {
+    fn log_candle(&mut self, asset: &str, period_ms: i64, candle: &Candle, sig: &Signal, entry: Option<f64>, ns: u64, buckets: Option<&Buckets>) {
         let Some(log) = &mut self.log else { return };
         let t = candle.slot * period_ms;
         let bases: Vec<String> = sig.bases.iter().map(i8::to_string).collect();
@@ -1259,7 +1270,7 @@ impl Hub {
             num(candle.low),
             num(candle.close),
             candle.ticks,
-            if signal.is_empty() { signal_json_for(sig, candle.slot, period_ms) } else { signal },
+            if signal.is_empty() { signal_json_for(sig, candle.slot, period_ms, buckets) } else { signal },
             bases.join(","),
             entry.is_some(),
             entry.map_or("null".into(), num),
@@ -1292,11 +1303,25 @@ impl Hub {
     }
 
     fn signal_json(&self, sig: &Signal, slot: i64, period_ms: i64) -> String {
-        signal_json_for(sig, slot, period_ms)
+        signal_json_for(sig, slot, period_ms, None)
     }
 }
 
-fn signal_json_for(sig: &Signal, slot: i64, period_ms: i64) -> String {
+/// The calibration panel: per bucket `[wins, picks, recent wins, recent picks]`.
+fn buckets_json(b: &Buckets) -> String {
+    let list = |recs: &[Record; BUCKETS], edge: fn(usize) -> f64| {
+        let mut s = String::from("[");
+        join(
+            &mut s,
+            recs.iter().enumerate().map(|(i, r)| format!("[{},{},{},{:.2},{:.2}]", num(edge(i)), r.wins, r.total, r.recent_wins(), r.weight())),
+        );
+        s.push(']');
+        s
+    };
+    format!(r#"{{"claimed":{},"track":{}}}"#, list(&b.claimed, claimed_bucket_edge), list(&b.track, track_bucket_edge))
+}
+
+fn signal_json_for(sig: &Signal, slot: i64, period_ms: i64, buckets: Option<&Buckets>) -> String {
     {
         let side = sig.side.map_or("null".into(), |s| format!("\"{}\"", side_name(s)));
         let best = sig.best.map_or("null".into(), |b| {
@@ -1310,7 +1335,7 @@ fn signal_json_for(sig: &Signal, slot: i64, period_ms: i64) -> String {
             )
         });
         format!(
-            r#"{{"time":{},"side":{side},"hold":{},"track":{},"best":{best},"voting":{},"learning":{},"rsi":{},"z":{}}}"#,
+            r#"{{"time":{},"side":{side},"hold":{},"track":{},"best":{best},"voting":{},"learning":{},"rsi":{},"z":{},"need":{},"trackNeed":{},"cal":{}}}"#,
             slot * period_ms,
             sig.hold.map_or("null".into(), |h| format!("\"{}\"", h.name())),
             track_json(&sig.track),
@@ -1318,6 +1343,9 @@ fn signal_json_for(sig: &Signal, slot: i64, period_ms: i64) -> String {
             sig.learning.map_or("null".into(), num),
             num(sig.rsi),
             num(sig.z),
+            num(sig.need),
+            num(sig.track_need),
+            buckets.map_or("null".into(), buckets_json),
         )
     }
 }

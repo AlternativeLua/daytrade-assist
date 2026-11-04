@@ -22,6 +22,7 @@ open "dist/Daytrade Assist.app"    # or drag it into /Applications
 The app keeps its data in `~/Library/Application Support/Daytrade Assist` on macOS, or `%APPDATA%\Daytrade Assist` on Windows:
 - `ticks/`: one log per pair, used for training on the next start.
 - `training.txt`: what every pair has learned on every timeframe, carried over between sessions.
+- `calibration.txt`: the bars rules must clear, measured on random walks (see *Calibration* under *How it decides*).
 - `journal.jsonl`: trade history.
 - `run.txt`: the run of losses in progress, so a restart carries on at the same multiplier step.
 - `logs/`: decision logs, and a log of every change in Pocket Option's asset table.
@@ -187,10 +188,36 @@ OTC prices come from each broker's own price generator, and the generators aren'
 1. Each closed candle feeds 12 base signals: last candle colour, 3-candle streak, the move in the last sixth of the candle, RSI(2), RSI(14), Bollinger ±2σ and ±1σ, stochastic(5,3), EMA 9/21 trend, wick rejection, trend pullback, and where the close sits in the candle's range.
 2. Each base signal is a pair of rules: **follow** (trade in its direction) and **fade** (trade against it), 24 rules in total. The feed decides which direction works.
 3. Every vote from every rule is scored against the next candle, whether it was traded or not. Recent votes count more (`--half-life`, 400 votes by default).
-4. A rule only qualifies while the lower confidence bound of its win rate (Wilson, `--z`) is above the pair's break-even rate at its current payout (54.1% at 85%, 52.1% at 92%).
+4. A rule only qualifies while the lower confidence bound of its win rate (Wilson, `--z`) is above the bar: the pair's break-even rate at its current payout (54.1% at 85%, 52.1% at 92%), or the calibrated bar below when that is higher. Its votes also alternate between two halves, and both halves have to clear the bar on their own (`--no-split-proof` turns this off): a lucky streak rarely survives both.
 5. **Track record.** The best of 24 rules always looks better than it is, because whichever rule got lucky lately rises to the top. On a feed with no lasting pattern that is usually a trend-follower riding the last move, so the bot would jump on a trend just as it ran out. To catch this, the bot scores its own picks on the next candle, traded or not, with a shorter memory (`--track-half-life`, 300 picks). That record is out of sample, because each pick is made before its candle is known. A qualifying rule is only traded once the bot has made at least 40 picks (`--track-min`) and the lower bound of their win rate is above break-even. When a trend breaks or the market turns choppy, the record drops and the bot stands aside. It resumes by itself when its picks win again. `--track-min 0` turns this off.
 
 Each pair and timeframe is learned separately. The decision takes about 250 ns. Logging, the UI and the bridge all run on other threads, after the decision is made.
+
+### Calibration: what luck reaches
+
+The best of 24 rules always looks good. On a random walk, the luckiest rule's lower bound (z 1) sits above break-even much of the time, and its raw win rate (z 0) further still. So instead of a fixed `z`, the app measures what the rules reach by luck and puts the bar there:
+
+```
+daytrade-assist calibrate                 # 200 random walks × 3,000 candles per pair and timeframe
+daytrade-assist calibrate --runs 50       # quicker and rougher
+```
+
+For every pair with a tick log (matching its tick spacing and volatility), plus a default profile for pairs without one, it runs the engine over seeded random walks on all six timeframes and records, at every candle, the best rule's lower bound and the track record's lower bound at each trade frequency level's `z`. The 99th percentile of each goes to `calibration.txt` in the data folder. Live, a rule's lower bound then has to beat the higher of break-even and that quantile, and so does the track record's. On noise the engine trades about 1% of candles or less; a real pattern still clears the bar, though it takes longer to prove.
+
+The app does this by itself: two minutes after it opens, and again whenever the file is over a week old, it calibrates in the background (a few seconds on a laptop: 19 pairs took 5 seconds) and the Training tab says when it last did. Without a file it behaves as before (break-even is the bar) and the Training tab says *Not calibrated, run calibrate*. `--no-calibration` keeps break-even as the bar. The file is only used while the settings it was made with (`--half-life`, `--min-samples`, `--track-half-life`, the split proof) are the same.
+
+What the bars come out at on the default profile (one tick a second), 1m candles:
+
+| statistic | z | bar (99th percentile on noise) | break-even at 92% |
+|---|---|---|---|
+| best rule's lower bound | 1 | 0.563 | 0.521 |
+| best rule's raw win rate | 0 | 0.616 | 0.521 |
+| track record's lower bound | 1 | 0.515 (break-even stays the bar) | 0.521 |
+| track record's raw win rate | 0 | 0.569 | 0.521 |
+
+The raw win rate reaches further by luck than the lower bound, so under calibration the *Active* level (which judges rules by their raw rate) gets the highest bar and trades a marginal pattern less than *Careful*, not more: on a simulated 60% pattern Careful trades 72% of candles, Balanced 70%, No track record check 73%, Active 24%. The levels then differ mainly in how much track record they ask for.
+
+**Claimed vs realised.** The Training tab also shows, for the selected pair and timeframe, every best pick scored on the next candle (traded or not), filed by the win rate the rule claimed at the time and by the track record's rate at the time. On a feed with no pattern every row sits near 50% whatever was claimed. These buckets are saved with the training and written to the decision logs' candle rows (`signal.cal`), with the bars in force (`signal.need`, `signal.trackNeed`).
 
 ### Calibration (simulated, 6 seeds × 20,000 candles, z = 1, fixed stake)
 
@@ -227,6 +254,7 @@ daytrade-assist sim --revert 0.2 --tf 1m            # instant backtest on simula
 daytrade-assist replay ticks.csv --asset EURUSD_otc --tf 15s
 daytrade-assist tcp 127.0.0.1:7000 --ui             # push `asset,timestamp,price` lines from anything
 daytrade-assist app --fresh-run                     # don't carry on the last session's run of losses
+daytrade-assist calibrate                           # measure what the rules reach by luck, per saved pair
 daytrade-assist --help
 ```
 

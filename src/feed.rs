@@ -33,6 +33,8 @@ pub enum Input {
     Balance { demo: bool, balance: f64 },
     /// What became of an order sent to Pocket Option.
     OrderResult { request_id: String, result: OrderResult },
+    /// A calibration finished in the background.
+    Calibrated(Box<crate::calibration::Calibration>),
     /// Save training and flush logs, then reply; sent before the app quits.
     Flush(Sender<()>),
     /// A finite source (file, stdin, instant sim) has finished.
@@ -291,6 +293,9 @@ pub struct SimParams {
     /// walk, 0.3 makes ~60% of candles reverse, negative values add momentum.
     pub revert: f64,
     pub realtime: bool,
+    /// When the run ends (instant) or starts (realtime), unix ms; 0 means now.
+    /// A fixed value makes a seed's candles the same on every run.
+    pub start_ms: i64,
 }
 
 /// Geometric random walk, optionally with candle-to-candle mean reversion. With
@@ -317,10 +322,11 @@ impl SimFeed {
         let ticks_per_min = 60_000 / step_ms as u64;
         // Realtime runs start now; instant runs end now, minute-aligned so a seed
         // always produces the same candles. Either way no tick is in the future.
+        let now = if p.start_ms > 0 { p.start_ms } else { now_ms() };
         let ts_ms = if p.realtime {
-            now_ms() - p.prefill as i64 * 60_000
+            now - p.prefill as i64 * 60_000
         } else {
-            now_ms().div_euclid(60_000) * 60_000 - (p.prefill + p.minutes) as i64 * 60_000
+            now.div_euclid(60_000) * 60_000 - (p.prefill + p.minutes) as i64 * 60_000
         };
         Self {
             rng: splitmix64(p.seed) | 1,
@@ -397,7 +403,7 @@ mod tests {
 
     #[test]
     fn seeds_are_distinct() {
-        let p = |seed| SimParams { seed, price: 1.0, prefill: 0, minutes: 1, step_ms: 1000, vol: 0.001, revert: 0.0, realtime: false };
+        let p = |seed| SimParams { seed, price: 1.0, prefill: 0, minutes: 1, step_ms: 1000, vol: 0.001, revert: 0.0, realtime: false, start_ms: 0 };
         let first = |seed| SimFeed::new(&p(seed)).next_tick().unwrap().price;
         assert_ne!(first(2), first(3));
     }

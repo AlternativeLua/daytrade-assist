@@ -760,6 +760,63 @@ fn daily_loss_caps_pause_for_the_day() {
 }
 
 #[test]
+fn calibrate_writes_the_bars_the_app_then_uses() {
+    let dir = std::env::temp_dir().join(format!("daytrade-calibrate-{}", std::process::id()));
+    let out = Command::new(BIN)
+        .args(["calibrate", "--runs", "2", "--candles", "300", "--data-dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("99% bars on random walks") && text.contains("1m       *") && text.contains("written to"), "{text}");
+    let file = std::fs::read_to_string(dir.join("calibration.txt")).unwrap();
+    assert!(file.starts_with("# daytrade-assist calibration v1 half-life 400"), "{file}");
+    // Six timeframes, two z values each, for the default profile.
+    assert_eq!(file.lines().filter(|l| !l.starts_with('#')).count(), 12, "{file}");
+
+    // The app picks the file up and says so; its rules now need the calibrated bar, not just break-even.
+    let addr = free_addr();
+    let start_app = |extra: &[&str]| {
+        Command::new(BIN)
+            .args(["pocket", "--quiet", "--no-color", "--ui-addr", &addr, "--data-dir"])
+            .arg(&dir)
+            .args(extra)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let ext = Some("chrome-extension://smoke-test");
+    let mut first = start_app(&[]);
+    wait_for("the UI server", || TcpStream::connect(&addr).is_ok());
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+    let mut history = String::from("history\n");
+    for i in 0..3600 {
+        let t = now - 3600.0 + i as f64;
+        history.push_str(&format!("EURUSD_otc,{t:.3},{:.5}\n", 1.085 + (i % 97) as f64 * 1e-5));
+    }
+    assert!(request(&addr, "POST", "/ingest", ext, &history).starts_with("HTTP/1.1 200"));
+    wait_for("the calibration in the Training tab", || {
+        let s = snapshot(&addr);
+        s.contains(r#""calibration":"Calibrated under an hour ago: 2 random walks × 300 candles per timeframe, 0 pairs with their own profile""#)
+    });
+    let s = snapshot(&addr);
+    let need = s.split(r#""tf":60,"candles":"#).nth(1).and_then(|r| r.split(r#""need":"#).nth(1)).and_then(|r| r.split(',').next()).and_then(|n| n.parse::<f64>().ok());
+    assert!(need.is_some_and(|n| n > 0.53), "the 1m bar should be above break-even: {need:?}");
+    let _ = first.kill();
+    let _ = first.wait();
+
+    let second = start_app(&["--no-calibration"]);
+    let _running = Running(second, dir.clone());
+    wait_for("the UI server again", || TcpStream::connect(&addr).is_ok());
+    wait_for("calibration off", || {
+        let _ = request(&addr, "POST", "/ingest", ext, &format!("stream\nEURUSD_otc,{:.3},1.08512\n", now + 1.0));
+        snapshot(&addr).contains(r#""calibration":"Calibration off (--no-calibration)"#)
+    });
+}
+
+#[test]
 fn the_multiplier_follows_what_pocket_option_paid() {
     let addr = free_addr();
     let dir = std::env::temp_dir().join(format!("daytrade-results-{}", std::process::id()));

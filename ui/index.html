@@ -415,6 +415,17 @@
     <div class="pane" id="tab-training">
       <div class="scroll"><table><thead><tr id="trainHead"></tr></thead><tbody id="trainRows"></tbody></table></div>
       <div class="note" id="trainNote"></div>
+      <div class="note" id="calNote"></div>
+      <h3 style="margin-top:16px">Claimed vs realised · selected pair and timeframe</h3>
+      <div class="hist-grid">
+        <div><h3>By the best rule's claimed win rate</h3><div class="scroll"><table><thead><tr>
+          <th>Claimed</th><th class="r" title="Recent picks, decayed like the track record">Picks</th><th class="r" title="Share of those picks that called the next candle">Realised</th><th class="r">All picks</th><th class="r">All-time</th>
+        </tr></thead><tbody id="calClaimed"></tbody></table></div></div>
+        <div><h3>By the track record's win rate at the time</h3><div class="scroll"><table><thead><tr>
+          <th>Track record</th><th class="r">Picks</th><th class="r">Realised</th><th class="r">All picks</th><th class="r">All-time</th>
+        </tr></thead><tbody id="calTrack"></tbody></table></div></div>
+      </div>
+      <div class="note">Every best pick, traded or not, scored on the candle after it. On a feed with no pattern every row sits near 50% whatever was claimed; if the engine is calibrated, the realised rate rises with the claimed one.</div>
     </div>
   </section>
 </main>
@@ -688,6 +699,7 @@ function handle(m) {
       if (S.forming && S.forming[0] <= m.c[0]) S.forming = null;
       safeUpdate(bar(m.c));
       renderSignal(); renderAccount(); renderMarkers(); renderRules(); renderPrice(); renderOverlay();
+      if ($('tab-training').classList.contains('on')) renderCalibration();
       break;
     case 'settled':
       S.trades.push(m.trade); S.stats = m.stats;
@@ -787,7 +799,7 @@ function renderSignal() {
   if (sig && sig.best && sig.learning == null && S.phase !== 'history') {
     $('ruleBox').style.display = '';
     $('ruleName').textContent = (sig.side ? '' : 'best candidate: ') + sig.best.rule;
-    $('ruleMeta').textContent = `win ${pct(sig.best.rate)} · lower bound ${pct(sig.best.lower)} · n ${Math.round(sig.best.n)} · need > ${pct(be())}`;
+    $('ruleMeta').textContent = `win ${pct(sig.best.rate)} · lower bound ${pct(sig.best.lower)} · n ${Math.round(sig.best.n)} · need > ${pct(sig.need ?? be())}${sig.need > be() + 1e-9 ? ' (calibrated bar; break-even ' + pct(be()) + ')' : ''}`;
   }
   renderProof(sig);
   $('ind').innerHTML = sig && S.phase !== 'history' ? `<span>RSI ${sig.rsi == null ? '—' : sig.rsi.toFixed(1)}</span><span>z ${sig.z == null ? '—' : (sig.z >= 0 ? '+' : '') + sig.z.toFixed(2)}</span><span>${sig.voting} rules voting</span>` : '';
@@ -810,7 +822,7 @@ function renderProof(sig) {
   const box = $('proof');
   if (!sig || !sig.track || sig.learning != null || S.phase === 'history') { box.style.display = 'none'; return; }
   box.style.display = '';
-  const t = sig.track, b = be(), min = trackMin();
+  const t = sig.track, b = sig.trackNeed ?? be(), min = trackMin();
   const proven = min <= 0 || (t.n >= min && t.lower > b);
   const st = proofState(t, proven, min);
   $('proofChip').className = 'chip ' + st.cls; $('proofChip').textContent = st.chip;
@@ -820,7 +832,7 @@ function renderProof(sig) {
   $('proofLb').style.width = (Math.abs(t.rate - t.lower) * 100) + '%';
   $('proofBe').style.left = (b * 100) + '%';
   $('proofText').textContent = t.n >= 0.5 ? `${pct(t.rate)} won · ≥${pct(t.lower)} proven · ${t.total.toLocaleString()} picks` : 'no picks scored yet';
-  $('proofBeText').textContent = `need ${pct(b)}`;
+  $('proofBeText').textContent = `need ${pct(b)}${b > be() + 1e-9 ? ' (calibrated)' : ''}`;
   $('proofWhy').textContent = min <= 0 ? 'Track record check is off (Trade frequency): trades on the rules alone.'
     : t.n < min ? `Every pick is scored on the next candle, traded or not. Trading starts once ${min} picks show a win rate above break-even. Trade frequency in the account card sets how strict this is.`
     : proven ? 'Its picks are beating break-even with confidence, so signals are traded.'
@@ -1199,13 +1211,13 @@ function renderTraining() {
     const cells = TIMEFRAMES.map(tf => {
       const r = byAsset.get(a)[tf];
       if (!r) return `<td class="r muted">—</td>`;
-      const min = trackMin(), t = r.track;
-      const rulesOk = r.best && r.best.lower > beA;
-      const proven = min <= 0 ? rulesOk : !!t && t.n >= min && t.lower > beA;
+      const min = trackMin(), t = r.track, need = r.need ?? beA, trackNeed = r.trackNeed ?? beA;
+      const rulesOk = r.best && r.best.lower > need;
+      const proven = min <= 0 ? rulesOk : !!t && t.n >= min && t.lower > trackNeed;
       const q = proven && (p ?? 0) >= minPayout() - 1e-9;
       if (q && streaming(a)) ready++;
       const title = !r.best ? 'still learning'
-        : `Bot's own picks: ${t && t.n >= 0.5 ? `${pct(t.rate)} recent, proven ≥ ${pct(t.lower)} over ${t.total} picks` : 'none yet'} vs break-even ${pct(beA)}.\nBest rule: ${r.best.rule}, ${pct(r.best.rate)} recent, lower bound ${pct(r.best.lower)} (n ${Math.round(r.best.n)}).`;
+        : `Bot's own picks: ${t && t.n >= 0.5 ? `${pct(t.rate)} recent, proven ≥ ${pct(t.lower)} over ${t.total} picks` : 'none yet'} vs the bar ${pct(trackNeed)} (break-even ${pct(beA)}).\nBest rule: ${r.best.rule}, ${pct(r.best.rate)} recent, lower bound ${pct(r.best.lower)} (n ${Math.round(r.best.n)}) vs the bar ${pct(need)}.`;
       const shown = !r.best ? 'learning' : t && t.n >= min ? pct(t.lower) : `proving ${Math.floor(t ? t.n : 0)}/${min}`;
       return `<td class="r num tcell${q ? ' q' : rulesOk ? ' c' : ''}${a === S.asset && tf === S.tf ? ' sel' : ''}" data-asset="${esc(a)}" data-tf="${tf}" title="${esc(title)}">${fmtN(r.candles)}<span class="muted"> · ${shown}</span></td>`;
     }).join('');
@@ -1214,7 +1226,22 @@ function renderTraining() {
   }).join('');
   $('nTraining').textContent = ready || '';
   const saved = T.savedAt ? `Last saved ${ago(T.savedAt)}` : 'Not saved yet';
-  $('trainNote').textContent = `Each cell: candles learned · how much of the bot's own track record is proven (lower bound, z ${S.status ? S.status.trackZ : 1}). Green cells beat their pair's break-even and are traded. Orange cells have a rule that looks good, but the bot's picks there aren't winning enough, so it stands aside. Click a cell to select it. Every pair you have open in Pocket Option learns all six timeframes at once, so open more pairs (extra tabs, or Pocket Option's multi-chart layout) to train them side by side. Training is saved every minute and when the app closes, and picked up on the next start. ${saved}${T.file ? ' · ' + T.file : ''}.`;
+  $('trainNote').textContent = `Each cell: candles learned · how much of the bot's own track record is proven (lower bound, z ${S.status ? S.status.trackZ : 1}). Green cells beat their bar and are traded. Orange cells have a rule that looks good, but the bot's picks there aren't winning enough, so it stands aside. Click a cell to select it. Every pair you have open in Pocket Option learns all six timeframes at once, so open more pairs (extra tabs, or Pocket Option's multi-chart layout) to train them side by side. Training is saved every minute and when the app closes, and picked up on the next start. ${saved}${T.file ? ' · ' + T.file : ''}.`;
+  $('calNote').textContent = T.calibration ? `${T.calibration}. The bar a rule's lower bound (and the track record's) must clear is the 99th percentile of what the best of 24 rules reaches by luck on random walks matched to each pair, or break-even if that is higher.` : '';
+  renderCalibration();
+}
+
+// Claimed vs realised for the selected pair and timeframe: every best pick, traded or not,
+// scored on the next candle and filed by what the engine claimed at the time.
+function renderCalibration() {
+  const cal = S.signal && S.signal.cal;
+  const rows = (list, fmtEdge, width) => (list || []).filter(r => r[2] > 0).map(r => {
+    const [edge, wins, total, w, n] = r, rate = n > 0 ? w / n : null, all = total ? wins / total : null;
+    return `<tr><td class="num">${fmtEdge(edge)}–${fmtEdge(edge + width)}</td><td class="r num">${Math.round(n)}</td><td class="r num ${rate > be() ? 'up' : 'down'}">${pct(rate)}</td><td class="r num">${total}</td><td class="r num">${pct(all)}</td></tr>`;
+  }).join('');
+  const claimed = cal ? rows(cal.claimed, e => e.toFixed(2), 0.02) : '', track = cal ? rows(cal.track, e => e.toFixed(2), 0.04) : '';
+  $('calClaimed').innerHTML = claimed || `<tr><td colspan="5" class="empty">No picks scored yet for ${esc(pairName(S.asset))} ${tfLabel(S.tf)}.</td></tr>`;
+  $('calTrack').innerHTML = track || `<tr><td colspan="5" class="empty">—</td></tr>`;
 }
 $('trainRows').addEventListener('click', e => {
   const td = e.target.closest('td.tcell');

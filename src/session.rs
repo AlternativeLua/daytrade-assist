@@ -3,10 +3,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Stdout, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
 use crate::Config;
+use crate::calibration::{self, Calibration, TickStats};
 use crate::candle::{Candle, MIN_PERIOD_MS};
 use crate::clock;
 use crate::feed::{AssetId, Input, OrderResult, Registry, Tick, TradeMode};
@@ -32,6 +33,11 @@ const STREAMING_MS: i64 = 10_000;
 const RESULT_WAIT_MS: i64 = 5_000;
 /// Orders of dropped trades kept until their result arrives.
 const MAX_DROPPED: usize = 10;
+/// How often to see whether the calibration needs redoing, and how old it may get.
+const CALIBRATION_CHECK_SECS: u64 = 3600;
+const CALIBRATION_MAX_AGE_SECS: u64 = 7 * 86_400;
+/// The first check comes this soon after the start, once the tick logs are in.
+const CALIBRATION_FIRST_CHECK_SECS: u64 = 120;
 
 /// How far into a candle a trade may still open. A candle whose closing tick
 /// comes later than this (prices stalled) is skipped: Pocket Option would
@@ -270,6 +276,15 @@ pub struct Session {
     resumed_step: Option<u32>,
     /// Decision time of the selected pair's last candle close, for its log row in auto mode.
     last_close_ns: u64,
+    /// The bars rules must clear, from calibration.txt, when it matches the settings.
+    calibration: Option<Calibration>,
+    calibration_path: Option<PathBuf>,
+    /// Why the file couldn't be used, for the Training tab.
+    calibration_note: Option<String>,
+    calibrating: bool,
+    last_calibration_check: Instant,
+    /// For sending results from background work (calibration) back to this thread.
+    pub tx: Option<SyncSender<Input>>,
 }
 
 impl Session {
@@ -301,11 +316,21 @@ impl Session {
         let today = saved_run.as_ref().filter(|r| r.day == day);
         let (day_pnl, day_chains_lost) = today.map_or((0.0, 0), |r| (r.day_pnl, r.day_chains_lost));
         let pending_run = saved_run.filter(|r| r.step > 0);
+
         let saved_frequency = frequency_path
             .as_deref()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| Frequency::parse(&s));
         let params = saved_frequency.map_or(cfg.params, |f| f.apply(cfg.params));
+        let calibration_path = cfg.data_dir.as_ref().map(|d| d.join(calibration::FILE));
+        let (calibration, calibration_note) = match calibration_path.as_deref().filter(|p| !cfg.no_calibration && p.exists()).map(|p| Calibration::load(p, &params)) {
+            Some(Ok(c)) => (Some(c), None),
+            Some(Err(e)) => {
+                eprintln!("{e}");
+                (None, Some(e))
+            }
+            None => (None, None),
+        };
         let po_balance = balance_path.as_deref().map_or([None, None], load_balances);
         let store = training_path.as_deref().map(training::load).unwrap_or_default();
         let mut periods = TIMEFRAMES_MS.to_vec();
@@ -383,7 +408,89 @@ impl Session {
             saved_run: None,
             resumed_step: None,
             last_close_ns: 0,
+            calibration,
+            calibration_path,
+            calibration_note,
+            calibrating: false,
+            last_calibration_check: Instant::now() - Duration::from_secs(CALIBRATION_CHECK_SECS - CALIBRATION_FIRST_CHECK_SECS),
+            tx: None,
         })
+    }
+
+    /// The bars for a pair and timeframe at the current trade frequency: the
+    /// calibrated quantiles, or 0 (break-even) without a calibration.
+    fn bars(&self, name: &str, period_ms: i64) -> (f64, f64) {
+        match &self.calibration {
+            Some(cal) => (
+                cal.get(name, period_ms, self.params.z).map_or(0.0, |r| r.rule),
+                cal.get(name, period_ms, self.params.track_z).map_or(0.0, |r| r.track),
+            ),
+            None => (0.0, 0.0),
+        }
+    }
+
+    /// Sets every engine's bars, after the calibration or the trade frequency changed.
+    fn apply_calibration(&mut self) {
+        for i in 0..self.series.len() {
+            let name = self.series[i].name.clone();
+            for j in 0..self.series[i].learners.len() {
+                let (rule, track) = self.bars(&name, self.series[i].learners[j].agg.period_ms());
+                self.series[i].learners[j].engine.set_calibration(rule, track);
+            }
+        }
+        if let Some(id) = self.active {
+            let (rule, track) = self.bars(&self.series[id as usize].name.clone(), self.learner.agg.period_ms());
+            self.learner.engine.set_calibration(rule, track);
+        }
+    }
+
+    /// Calibrates in the background when there is no usable calibration or it
+    /// is over a week old, looking once an hour.
+    fn maybe_calibrate(&mut self) {
+        if self.cfg.no_calibration || self.calibrating || self.last_calibration_check.elapsed().as_secs() < CALIBRATION_CHECK_SECS {
+            return;
+        }
+        self.last_calibration_check = Instant::now();
+        let (Some(path), Some(tx)) = (&self.calibration_path, &self.tx) else { return };
+        let age = fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok());
+        if self.calibration.is_some() && age.is_some_and(|a| a.as_secs() < CALIBRATION_MAX_AGE_SECS) {
+            return;
+        }
+        let mut profiles = vec![TickStats::default_profile()];
+        for s in self.series.iter().filter(|s| !is_demo(&s.name)) {
+            let recent: Vec<Tick> = s.ticks.iter().rev().take(50_000).rev().copied().collect();
+            if let Some(p) = TickStats::of(&s.name, &recent) {
+                profiles.push(p);
+            }
+        }
+        let (params, periods, tx) = (self.params, self.periods.clone(), tx.clone());
+        let (runs, candles) = (self.cfg.calibration_runs, self.cfg.calibration_candles);
+        let spawned = std::thread::Builder::new().name("calibrate".into()).spawn(move || {
+            let cal = calibration::run(&params, &profiles, &periods, runs, candles, 1, |_| {});
+            let _ = tx.send(Input::Calibrated(Box::new(cal)));
+        });
+        self.calibrating = spawned.is_ok();
+        self.push_training();
+    }
+
+    /// The calibration in use, or why there is none, for the Training tab.
+    fn calibration_text(&self) -> String {
+        if self.cfg.no_calibration {
+            return "Calibration off (--no-calibration): a rule needs only beat break-even".into();
+        }
+        let again = if self.calibrating { "; recalibrating in the background" } else { "" };
+        match &self.calibration {
+            Some(c) => {
+                let age = (now_ms() - c.at_ms).max(0) / 3_600_000;
+                let when = if age < 1 { "under an hour ago".to_owned() } else if age < 48 { format!("{age} h ago") } else { format!("{} days ago", age / 24) };
+                format!("Calibrated {when}: {} random walks × {} candles per timeframe, {} pairs with their own profile{again}", c.runs, c.candles, c.pairs())
+            }
+            None if self.calibrating => "Not calibrated yet: calibrating in the background, which takes a few seconds".into(),
+            None => format!(
+                "Not calibrated, run calibrate{}. The app starts one in the background a few minutes after it opens",
+                self.calibration_note.as_deref().map_or(String::new(), |n| format!(" ({n})"))
+            ),
+        }
     }
 
     /// Consumes inputs until every finite source is done (forever if there are none).
@@ -437,6 +544,8 @@ impl Session {
                         for l in self.series.iter_mut().flat_map(|s| &mut s.learners) {
                             l.engine.set_frequency(&p);
                         }
+                        // The bars depend on z, so they follow the level.
+                        self.apply_calibration();
                         self.push_training();
                     }
                     if let Some(stake) = change.stake {
@@ -524,6 +633,18 @@ impl Session {
                     self.push_status();
                 }
                 Input::OrderResult { request_id, result } => self.on_order_result(&request_id, result),
+                Input::Calibrated(cal) => {
+                    self.calibrating = false;
+                    if let Some(path) = &self.calibration_path {
+                        if let Err(e) = cal.save(path) {
+                            eprintln!("couldn't save the calibration to {}: {e}", path.display());
+                        }
+                    }
+                    self.calibration = Some(*cal);
+                    self.calibration_note = None;
+                    self.apply_calibration();
+                    self.push_training();
+                }
                 Input::Flush(done) => {
                     self.save_training();
                     self.save_run();
@@ -572,7 +693,10 @@ impl Session {
     /// A learner starting from whatever was saved for this asset and timeframe.
     fn new_learner(&self, name: &str, period_ms: i64) -> Learner {
         let saved = self.store.get(&(name.to_owned(), period_ms)).copied();
-        Learner::new(period_ms, self.params(), self.breakeven_for(name), saved)
+        let mut l = Learner::new(period_ms, self.params(), self.breakeven_for(name), saved);
+        let (rule, track) = self.bars(name, period_ms);
+        l.engine.set_calibration(rule, track);
+        l
     }
 
     fn breakeven_for(&self, name: &str) -> f64 {
@@ -599,9 +723,11 @@ impl Session {
     /// ticks arrived. Each keeps its earlier training where that knows more.
     fn rebuild_learners(&mut self, id: AssetId) {
         let (params, breakeven) = (self.params(), self.breakeven_for(&self.series[id as usize].name));
+        let bars: Vec<(f64, f64)> = self.series[id as usize].learners.iter().map(|l| self.bars(&self.series[id as usize].name, l.agg.period_ms())).collect();
         let s = &mut self.series[id as usize];
-        for l in &mut s.learners {
+        for (l, (rule, track)) in s.learners.iter_mut().zip(bars) {
             let mut fresh = Learner::new(l.agg.period_ms(), params, breakeven, l.snapshot());
+            fresh.engine.set_calibration(rule, track);
             for &t in &s.ticks {
                 fresh.push(t);
             }
@@ -641,6 +767,7 @@ impl Session {
             .flat_map(|s| {
                 s.learners.iter().map(|l| {
                     let (best, track, proven) = l.standing();
+                    let (need, track_need) = l.engine.thresholds();
                     TrainingRow {
                         asset: s.name.clone(),
                         period_ms: l.agg.period_ms(),
@@ -648,6 +775,8 @@ impl Session {
                         best,
                         track,
                         proven,
+                        need,
+                        track_need,
                     }
                 })
             })
@@ -656,6 +785,7 @@ impl Session {
             rows,
             saved_at: self.saved_at,
             file: self.training_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            calibration: self.calibration_text(),
         });
     }
 
@@ -715,6 +845,7 @@ impl Session {
     fn housekeeping(&mut self) -> io::Result<()> {
         self.last_housekeeping = Instant::now();
         self.roll_day();
+        self.maybe_calibrate();
         self.result_overdue();
         self.drop_stale_trade();
         self.follow_streaming()?;
@@ -774,6 +905,11 @@ impl Session {
                 (self.auto && self.auto_allows(id) && self.same_kind(id)) || sig.side.is_some() || sig.best.is_some() || held
             };
             if log {
+                let buckets = self.series[id as usize]
+                    .learners
+                    .iter()
+                    .find(|l| l.agg.period_ms() == period_ms)
+                    .map_or_else(crate::strategy::Buckets::default, |l| *l.engine.buckets());
                 if let Some(ui) = &self.ui {
                     ui.send(Event::BackgroundClosed {
                         asset: self.series[id as usize].name.clone(),
@@ -782,6 +918,7 @@ impl Session {
                         sig: *sig,
                         entry: opened.then_some(t.price),
                         ns: if selected { self.last_close_ns } else { 0 },
+                        buckets,
                     });
                 }
             }
@@ -1229,6 +1366,8 @@ impl Session {
             .and_then(Learner::snapshot);
         let breakeven = 1.0 / (1.0 + self.payout_or_default());
         self.learner = Learner::new(period_ms, self.params(), breakeven, trained);
+        let (rule, track) = self.bars(&self.series[id as usize].name.clone(), period_ms);
+        self.learner.engine.set_calibration(rule, track);
         // Auto mode's account and open trade carry on; the replay gets an account of its own.
         let kept = if self.auto {
             let fresh = self.new_paper();
@@ -1598,6 +1737,7 @@ impl Session {
                     records: *self.learner.engine.records(),
                     // In auto mode this pair's trades are decided in `background_close`, which logs it.
                     log: !auto,
+                    buckets: *self.learner.engine.buckets(),
                 });
             }
             if !self.quiet {

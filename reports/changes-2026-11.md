@@ -42,3 +42,32 @@ What to look for in the next weekly report:
 - How long runs wait between a loss and the next multiplied step (candle rows with `inRun: true, traded: false`), against the week before.
 - Whether multiplied steps on a different pair from the loss win more than on the same pair, now that there are many of them.
 - Any `dailyStop` pause, and whether the user set a limit at all.
+
+## Phase 3: calibrate when not to trade (4 Nov)
+
+What changed (these change live trading at the defaults; `--no-calibration` and `--no-split-proof` restore the old behaviour):
+
+- **Null-model calibration.** `daytrade-assist calibrate [--runs 200] [--candles 3000] [--data-dir]` runs the engine over seeded random walks matched to every saved pair's tick spacing and volatility (plus a default profile `*`), on all six timeframes, and writes the 99th percentile of the best rule's lower bound and of the track record's lower bound, at z 0 and z 1 (the levels' values), to `calibration.txt`. Live, each engine's bar is max(break-even + margin, that quantile), per quantity, and `signal.need` / `signal.trackNeed` in the candle rows say what the bar was. The app calibrates by itself two minutes after it opens when there is no usable file, and again when the file is over a week old (checked hourly). The file is tied to the settings it was made with (half-life, min-samples, track-half-life, split proof) and ignored, with a note in the Training tab, when they differ.
+- **Split-sample proof.** Each rule's votes alternate between two halves; a rule qualifies only when both halves' lower bounds beat the bar as well. `training.txt` is now v2 (whole record, half A, half B per rule, then the track record, then the calibration panel); a v1 file is migrated on load by copying each record into both halves, with a note on stderr. Default on; `--no-split-proof` turns it off.
+- **Calibration panel.** The engine keeps 10 buckets of (hits, picks) by the best pick's claimed rate (0.50–0.52 … 0.68+) and 10 by the track record's rate (under 0.40 … 0.72+), decayed with the track half-life, scored on every candle traded or not. Shown in the Training tab for the selected pair and timeframe, saved in `training.txt`, and written to every candle row as `signal.cal` (`[bucket edge, hits, picks, recent hits, recent picks]`). Candle rows grow by about 600 bytes.
+
+Calibration on the saved ticks (19 profiles, 200 walks × 3,000 candles, 589,400 samples each, 4.8 s wall):
+
+| timeframe | best rule's lower bound, z 1 | best rule's raw rate, z 0 | track record's lower bound, z 1 | track record's raw rate, z 0 |
+|---|---|---|---|---|
+| 1m, default profile | 0.563 | 0.617 | 0.543 | 0.565 |
+| 1m, per pair (18) | 0.558–0.565 | 0.611–0.618 | 0.519–0.556 | 0.556–0.571 |
+| 5m, per pair | 0.557–0.565 | 0.609–0.617 | 0.519–0.565 | 0.558–0.567 |
+
+The bars barely depend on the pair, so the pair profiles mostly confirm the default. Break-even at 92% is 0.521: calibration raises the rule bar by about 4 points at z 1 and 10 points at z 0.
+
+Effect, measured in the unit test (`calibration::tests`), fresh random walks at 1m, every level: 0.00% of candles traded (the split proof on top of the 99th-percentile bar takes it well under the 1% the bar alone would give; uncalibrated, the loosest level traded 1.75%). On a simulated 60% pattern (reversion 0.3, 8,000 candles): Careful 72%, Balanced 70%, No track record check 73%, **Active 24%**. The raw win rate the Active level judges rules by reaches further by luck than the lower bound, so its calibrated bar (0.617) is higher than a 60% rule can reliably clear within the sample. This is a real finding about raw-rate selection, not a bug: under calibration, Active is the strictest level on patterns. The README says so.
+
+Before/after on the live decision logs (`scripts/calibration_check.py`): the "before" table is the Phase 1 baseline above (claimed 0.58–0.62 hits 45.7–46.5%, traded picks 43.1%). The "after" table needs the app to run with this build for a few thousand candles; the panel in the Training tab shows the same buckets live. The replay before/after is in the Phase 4 entry.
+
+What to look for in the next weekly report:
+
+- Far fewer trades at every level: on the OTC feed the bot should trade close to 0% of candles. Count candle rows with `traded: true` against all candle rows, and `signal.need` (should be about 0.56 at Careful/Balanced, 0.62 at Active).
+- `status` rows with `trackZ` and the `Not calibrated` / `Calibrated` text in the Training tab; `calibration.txt` in the data folder, under a week old.
+- The claimed-vs-realised buckets (`signal.cal` on the last candle row of each pair): on this feed every bucket should still sit near 50%; a calibrated engine shows the realised rate rising with the claimed one.
+- Any trade whose `signal.best.lower` is below `signal.need`: there should be none.

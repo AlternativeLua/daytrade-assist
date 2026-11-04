@@ -12,6 +12,13 @@
 //! last move. So the engine also keeps a track record of its own picks, scored
 //! on the next candle like everything else. That record is out of sample by
 //! construction, and nothing is traded unless it too clears break-even.
+//!
+//! Two more checks make "clears break-even" mean something on a feed with no
+//! pattern. A rule's votes alternate between two halves, and both halves must
+//! clear the bar on their own (a lucky streak rarely survives both). And the
+//! bar itself can be raised to what the best of 24 rules reaches by luck on a
+//! random walk (see `calibration`), so that on noise the engine trades about
+//! 1% of candles instead of whatever the last lucky rule says.
 
 use crate::candle::Candle;
 use crate::indicators::{Bollinger, Ema, Rsi, Stochastic};
@@ -115,6 +122,8 @@ pub struct Params {
     pub track_min: f64,
     /// Confidence z for the track record's lower bound; 0 trades while its raw win rate beats break-even.
     pub track_z: f64,
+    /// A rule only qualifies while both halves of its votes clear the bar on their own.
+    pub split_proof: bool,
 }
 
 impl Default for Params {
@@ -127,8 +136,40 @@ impl Default for Params {
             track_half_life: 300.0,
             track_min: 40.0,
             track_z: 1.0,
+            split_proof: true,
         }
     }
+}
+
+/// Buckets of the calibration panel: realised hits by what the engine claimed.
+pub const BUCKETS: usize = 10;
+
+/// Bucket of a best pick's claimed rate: under 0.52, then 0.02 wide up to 0.68 and over.
+pub fn claimed_bucket(rate: f64) -> usize {
+    ((rate - 0.50) / 0.02).floor().clamp(0.0, (BUCKETS - 1) as f64) as usize
+}
+
+/// Bucket of the track record's rate: under 0.40, then 0.04 wide up to 0.72 and over.
+pub fn track_bucket(rate: f64) -> usize {
+    ((rate - 0.36) / 0.04).floor().clamp(0.0, (BUCKETS - 1) as f64) as usize
+}
+
+/// Lower edge of a bucket, for display.
+pub fn claimed_bucket_edge(i: usize) -> f64 {
+    0.50 + 0.02 * i as f64
+}
+
+pub fn track_bucket_edge(i: usize) -> f64 {
+    0.36 + 0.04 * i as f64
+}
+
+/// How the engine's claims have held up: realised hits by the best pick's
+/// claimed rate, and by the track record's rate at the time, decayed with
+/// the track half-life. Scored on every candle, traded or not.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Buckets {
+    pub claimed: [Record; BUCKETS],
+    pub track: [Record; BUCKETS],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -237,6 +278,10 @@ pub struct Signal {
     /// Why there is no side; `None` when trading.
     pub hold: Option<Hold>,
     pub track: Track,
+    /// What a rule's lower bound has to beat: break-even plus the margin, or the calibrated bar.
+    pub need: f64,
+    /// What the track record's lower bound has to beat.
+    pub track_need: f64,
     /// The traded rule, or the strongest candidate when holding.
     pub best: Option<Pick>,
     pub voting: u8,
@@ -356,37 +401,87 @@ pub struct Engine {
     p: Params,
     decay: f64,
     track_decay: f64,
-    threshold: f64,
+    breakeven: f64,
+    /// What a rule's lower bound must beat: break-even plus the margin, or the calibrated bar.
+    rule_threshold: f64,
+    /// What the track record's lower bound must beat.
+    track_threshold: f64,
+    /// Calibrated bars (what luck reaches on a random walk), 0 when not calibrated.
+    cal_rule: f64,
+    cal_track: f64,
     ind: Indicators,
     records: [Record; EXPERTS],
+    /// Each rule's votes, alternating between two halves, for the split-sample proof.
+    halves: [[Record; EXPERTS]; 2],
     pending: [i8; EXPERTS],
     /// The engine's own picks, scored whether or not they were traded.
     track: Record,
     /// Direction picked for the next candle (+1, -1, or 0 for none).
     track_vote: i8,
+    /// Last candle's best pick (direction, claimed-rate bucket) and track-rate bucket, scored on this candle.
+    pending_best: (i8, u8),
+    pending_track_bucket: u8,
+    buckets: Buckets,
     /// Candles learned from, including ones learned in earlier sessions.
     candles: u64,
 }
 
 impl Engine {
     pub fn new(p: Params, breakeven: f64) -> Self {
-        Self {
+        let mut e = Self {
             p,
             decay: 0.5f64.powf(1.0 / p.half_life.max(1.0)),
             track_decay: 0.5f64.powf(1.0 / p.track_half_life.max(1.0)),
-            threshold: breakeven + p.margin,
+            breakeven,
+            rule_threshold: 0.0,
+            track_threshold: 0.0,
+            cal_rule: 0.0,
+            cal_track: 0.0,
             ind: Indicators::new(),
             records: [Record::default(); EXPERTS],
+            halves: [[Record::default(); EXPERTS]; 2],
             pending: [0; EXPERTS],
             track: Record::default(),
             track_vote: 0,
+            pending_best: (0, 0),
+            pending_track_bucket: 0,
+            buckets: Buckets::default(),
             candles: 0,
-        }
+        };
+        e.update_thresholds();
+        e
+    }
+
+    fn update_thresholds(&mut self) {
+        let base = self.breakeven + self.p.margin;
+        self.rule_threshold = base.max(self.cal_rule);
+        self.track_threshold = base.max(self.cal_track);
     }
 
     /// Break-even win rate a rule must beat, for when the payout changes.
     pub fn set_breakeven(&mut self, breakeven: f64) {
-        self.threshold = breakeven + self.p.margin;
+        self.breakeven = breakeven;
+        self.update_thresholds();
+    }
+
+    /// Raises the bars to what luck reaches on a random walk: the calibrated
+    /// quantiles of the best rule's lower bound and of the track record's
+    /// lower bound. 0 for either leaves break-even as the bar.
+    pub fn set_calibration(&mut self, rule: f64, track: f64) {
+        self.cal_rule = rule.max(0.0);
+        self.cal_track = track.max(0.0);
+        self.update_thresholds();
+    }
+
+    /// The calibrated bars in use (rule, track record), 0 when none.
+    #[cfg(test)]
+    pub fn calibration(&self) -> (f64, f64) {
+        (self.cal_rule, self.cal_track)
+    }
+
+    /// What a rule's lower bound and the track record's lower bound must beat.
+    pub fn thresholds(&self) -> (f64, f64) {
+        (self.rule_threshold, self.track_threshold)
     }
 
     /// Changes how readily it trades; what has been learned is kept.
@@ -398,6 +493,21 @@ impl Engine {
 
     pub fn records(&self) -> &[Record; EXPERTS] {
         &self.records
+    }
+
+    pub fn halves(&self) -> &[[Record; EXPERTS]; 2] {
+        &self.halves
+    }
+
+    pub fn buckets(&self) -> &Buckets {
+        &self.buckets
+    }
+
+    /// The lower of a rule's two halves' lower bounds.
+    #[inline]
+    fn half_lower(&self, i: usize) -> f64 {
+        let h = |r: &Record| wilson_lower(r.w, r.n, self.p.z);
+        h(&self.halves[0][i]).min(h(&self.halves[1][i]))
     }
 
     pub fn candles(&self) -> u64 {
@@ -420,19 +530,31 @@ impl Engine {
         }
     }
 
-    /// Whether the engine's own picks are beating break-even with confidence.
+    /// Whether the engine's own picks are beating the bar with confidence.
     pub fn proven(&self) -> bool {
-        self.p.track_min <= 0.0 || (self.track.n >= self.p.track_min && self.track().lower > self.threshold)
+        self.p.track_min <= 0.0 || (self.track.n >= self.p.track_min && self.track().lower > self.track_threshold)
     }
 
     /// Replaces what has been learned with saved training. Indicators and the
     /// votes waiting for the next candle are kept, and so is the track record
     /// when the saved training has none (it was saved before there was one).
-    pub fn restore(&mut self, records: [Record; EXPERTS], candles: u64, track: Option<Record>) {
+    /// Training saved before the halves copies each record into both.
+    pub fn restore(
+        &mut self,
+        records: [Record; EXPERTS],
+        candles: u64,
+        track: Option<Record>,
+        halves: Option<[[Record; EXPERTS]; 2]>,
+        buckets: Option<Buckets>,
+    ) {
         self.records = records;
+        self.halves = halves.unwrap_or([records, records]);
         self.candles = candles;
         if let Some(t) = track {
             self.track = t;
+        }
+        if let Some(b) = buckets {
+            self.buckets = b;
         }
     }
 
@@ -464,13 +586,22 @@ impl Engine {
         self.candles += 1;
         let color = sign(c.close - c.open);
         if color != 0 {
-            for (rec, &vote) in self.records.iter_mut().zip(&self.pending) {
+            for i in 0..EXPERTS {
+                let vote = self.pending[i];
                 if vote != 0 {
+                    let rec = &mut self.records[i];
+                    let half = (rec.total % 2) as usize;
                     rec.record(vote == color, self.decay);
+                    self.halves[half][i].record(vote == color, self.decay);
                 }
             }
             if self.track_vote != 0 {
                 self.track.record(self.track_vote == color, self.track_decay);
+            }
+            if self.pending_best.0 != 0 {
+                let hit = self.pending_best.0 == color;
+                self.buckets.claimed[self.pending_best.1 as usize].record(hit, self.track_decay);
+                self.buckets.track[self.pending_track_bucket as usize].record(hit, self.track_decay);
             }
         }
 
@@ -480,6 +611,8 @@ impl Engine {
             side: None,
             hold: Some(if most < self.p.min_samples { Hold::Learning } else { Hold::NoEdge }),
             track: self.track(),
+            need: self.rule_threshold,
+            track_need: self.track_threshold,
             best: None,
             voting: 0,
             learning: (most < self.p.min_samples).then_some(most),
@@ -511,7 +644,7 @@ impl Engine {
             if sig.best.is_none_or(|b| pick.lower > b.lower) {
                 sig.best = Some(pick);
             }
-            if pick.lower > self.threshold {
+            if pick.lower > self.rule_threshold && (!self.p.split_proof || self.half_lower(i) > self.rule_threshold) {
                 let slot = if vote > 0 { &mut best_call } else { &mut best_put };
                 if slot.is_none_or(|b| pick.lower > b.lower) {
                     *slot = Some(pick);
@@ -541,6 +674,9 @@ impl Engine {
                 sig.hold = Some(if self.track.n < self.p.track_min { Hold::Proving } else { Hold::Unproven });
             }
         }
+        // The calibration panel scores the best pick, traded or not, on the next candle.
+        self.pending_best = sig.best.map_or((0, 0), |b| (if b.side == Side::Call { 1 } else { -1 }, claimed_bucket(b.rate) as u8));
+        self.pending_track_bucket = track_bucket(sig.track.rate) as u8;
         sig
     }
 }
@@ -618,10 +754,88 @@ mod tests {
         noise(&mut e, 2000);
         let before = e.track().total;
         assert!(before > 0);
-        e.restore(*e.records(), e.candles(), None);
+        e.restore(*e.records(), e.candles(), None, None, None);
         assert_eq!(e.track().total, before);
-        e.restore(*e.records(), e.candles(), Some(Record::default()));
+        e.restore(*e.records(), e.candles(), Some(Record::default()), None, None);
         assert_eq!(e.track().total, 0);
+    }
+
+    #[test]
+    fn votes_alternate_between_the_halves() {
+        let mut e = Engine::new(Params::default(), 0.54);
+        noise(&mut e, 1000);
+        for (i, r) in e.records().iter().enumerate() {
+            let (a, b) = (&e.halves()[0][i], &e.halves()[1][i]);
+            assert_eq!(a.total + b.total, r.total);
+            assert!(a.total.abs_diff(b.total) <= 1, "{i}: {a:?} vs {b:?}");
+            assert_eq!(a.wins + b.wins, r.wins);
+        }
+        // Training saved without halves restores as two copies of the whole record.
+        let (records, candles) = (*e.records(), e.candles());
+        e.restore(records, candles, None, None, None);
+        assert_eq!(e.halves()[0][0].total, records[0].total);
+    }
+
+    #[test]
+    fn the_split_proof_holds_back_a_rule_whose_halves_disagree() {
+        // The alternating feed makes "fade last-candle" perfect: both halves agree, so it trades.
+        let mut e = Engine::new(Params::default(), 0.54);
+        let mut price = 1.0;
+        let mut last = None;
+        for i in 0..120 {
+            let next = if i % 2 == 0 { price + 1e-4 } else { price - 1e-4 };
+            last = Some(e.on_close(&candle(i, price, next)));
+            price = next;
+        }
+        assert!(last.unwrap().side.is_some());
+        // A rule that is right on every even vote and wrong on every odd one has a fine
+        // overall record but one half that is all losses: with the proof it never qualifies.
+        let fade = 1; // fade last-candle
+        let mut rigged = Engine::new(Params { z: 0.0, ..Params::default() }, 0.54);
+        let mut plain = Engine::new(Params { z: 0.0, split_proof: false, ..Params::default() }, 0.54);
+        for e in [&mut rigged, &mut plain] {
+            let mut r = [Record::default(); EXPERTS];
+            let mut h = [[Record::default(); EXPERTS]; 2];
+            r[fade] = Record::from_parts(60.0, 100.0, 60, 100);
+            h[0][fade] = Record::from_parts(45.0, 50.0, 45, 50);
+            h[1][fade] = Record::from_parts(15.0, 50.0, 15, 50);
+            e.restore(r, 100, Some(Record::from_parts(40.0, 60.0, 40, 60)), Some(h), None);
+        }
+        let probe = candle(200, 1.0, 1.001);
+        let (a, b) = (rigged.peek(&probe), plain.peek(&probe));
+        assert_eq!(b.side, Some(Side::Put), "{b:?}");
+        assert_eq!(a.side, None, "{a:?}");
+        assert_eq!(a.hold, Some(Hold::NoEdge));
+    }
+
+    #[test]
+    fn calibration_raises_the_bar() {
+        let mut e = Engine::new(Params::default(), 0.52);
+        assert_eq!(e.thresholds(), (0.52, 0.52));
+        e.set_calibration(0.56, 0.50);
+        assert_eq!(e.thresholds(), (0.56, 0.52));
+        e.set_breakeven(0.58);
+        assert_eq!(e.thresholds(), (0.58, 0.58));
+        assert_eq!(e.calibration(), (0.56, 0.50));
+        let sig = e.on_close(&candle(0, 1.0, 1.1));
+        assert_eq!((sig.need, sig.track_need), (0.58, 0.58));
+    }
+
+    #[test]
+    fn the_panel_scores_every_best_pick() {
+        let mut e = Engine::new(Params { z: 0.0, half_life: 60.0, min_samples: 30.0, ..Params::default() }, 0.5);
+        noise(&mut e, 3000);
+        let b = e.buckets();
+        let picks: u32 = b.claimed.iter().map(|r| r.total).sum();
+        assert!(picks > 2000, "{picks}");
+        assert_eq!(picks, b.track.iter().map(|r| r.total).sum::<u32>());
+        let hits: u32 = b.claimed.iter().map(|r| r.wins).sum();
+        let rate = hits as f64 / picks as f64;
+        assert!((0.45..0.55).contains(&rate), "noise should hit about half: {rate}");
+        assert_eq!(claimed_bucket(0.49), 0);
+        assert_eq!(claimed_bucket(0.531), 1);
+        assert_eq!(claimed_bucket(0.9), BUCKETS - 1);
+        assert_eq!(track_bucket(0.5), 3);
     }
 
     #[test]
