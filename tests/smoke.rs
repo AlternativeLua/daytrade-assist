@@ -110,6 +110,47 @@ fn replay_reads_asset_lines_from_a_file() {
 }
 
 #[test]
+fn batch_replay_is_byte_identical_between_runs() {
+    let dir = std::env::temp_dir().join(format!("daytrade-batch-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("ticks")).unwrap();
+    // Two pairs: one alternates every 1 s candle (a pattern), one drifts up and down over two minutes.
+    let mut a = String::new();
+    let mut b = String::new();
+    let mut p = 1.0;
+    for i in 0..5400 {
+        let close = if i % 2 == 0 { 1.0852 } else { 1.0848 };
+        a.push_str(&format!("AAA_otc,{}.0,1.08500\nAAA_otc,{}.5,{close:.5}\n", 1_700_000_000 + i, 1_700_000_000 + i));
+        p += if i % 120 < 60 { 1e-5 } else { -1e-5 };
+        b.push_str(&format!("BBB_otc,{},{p:.5}\n", 1_700_000_000 + i));
+    }
+    std::fs::write(dir.join("ticks").join("AAA_otc.csv"), a).unwrap();
+    std::fs::write(dir.join("ticks").join("BBB_otc.csv"), b).unwrap();
+    let run = |n: u32| {
+        let out = Command::new(BIN)
+            .args(["replay", "--all", "--tf", "1s,30s", "--frequency", "careful,active", "--data-dir"])
+            .arg(&dir)
+            .arg("--out")
+            .arg(dir.join(format!("results-{n}.csv")))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        (String::from_utf8_lossy(&out.stdout).into_owned(), std::fs::read(dir.join(format!("results-{n}.csv"))).unwrap())
+    };
+    let (text1, csv1) = run(1);
+    let (text2, csv2) = run(2);
+    let _ = std::fs::remove_dir_all(&dir);
+    // Only the last line names the output file, which this test varies.
+    let body = |t: &str| t.trim_end().rsplit_once('\n').map(|(b, _)| b.to_owned()).unwrap_or_default();
+    assert_eq!(body(&text1), body(&text2));
+    assert_eq!(csv1, csv2);
+    assert!(text1.contains("replay --all: 2 pairs (2 with trades), 4 configurations") && text1.contains("1s careful") && text1.contains("holdout 30%"), "{text1}");
+    assert!(text1.contains("4 configurations tried") && text1.contains("trade rows written to"), "{text1}");
+    let csv = String::from_utf8_lossy(&csv1);
+    assert!(csv.starts_with("pair,tf,level,time,side,rule,claimed,lower,track,step,outcome,pnl,flat,holdout\n"));
+    assert!(csv.lines().any(|l| l.starts_with("AAA_otc,1,careful,") && l.contains(",fade last-candle,") && l.contains(",WIN,")), "{csv}");
+}
+
+#[test]
 fn bridge_ticks_reach_the_ui() {
     let addr = free_addr();
     let dir = std::env::temp_dir().join(format!("daytrade-smoke-{}", std::process::id()));

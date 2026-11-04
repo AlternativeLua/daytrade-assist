@@ -118,6 +118,20 @@ python3 scripts/calibration_check.py --days 30   # claimed confidence vs realise
 
 `analyze_trades.py` prints everything on this computer's clock: Pocket Option's feed clock runs about 2 hours ahead, and the script measures the offset from the orders' request ids. `calibration_check.py` is the first thing to run after any strategy change: on a feed with no pattern every row sits near 50%, and a calibrated engine shows the realised rate rising with the claimed one.
 
+### Replaying everything
+
+```
+daytrade-assist replay --all                                  # every saved pair, all six timeframes, all four levels
+daytrade-assist replay --all --tf 1m,5m --frequency careful,active --out /tmp/r.csv
+daytrade-assist replay --all --no-calibration --no-split-proof  # the engine as it was before November 2026
+```
+
+`replay --all` runs every `ticks/*.csv` in the data folder through the engine with no live gating (no payout filter, no entry window, no pause), from a fresh engine per pair, and writes one CSV row per trade: pair, timeframe, level, time, side, rule, its claimed rate and lower bound, the track record's rate, the multiplier step, outcome, P&L and the flat result. For each configuration (timeframe × level) it prints the trades, win rate and flat result per trade with a 95% bootstrap interval, the same for the first 70% of each pair's time and for the last 30% (the holdout, `--holdout`), and the P&L with and without the multiplier. The last lines say how many configurations were tried and where the best one sits against what that many tries reach on no-edge data (every decided trade redrawn as a coin flip, 1,000 rounds): a best configuration at the 60th percentile of that is luck. The same ticks and settings give byte-identical output, so a result can be reproduced.
+
+### Weekly report notes
+
+Every strategy change gets a pre-registered experiment before it goes live: copy `reports/TEMPLATE-experiment.md`, write down the hypothesis, the exact setting, the pass rule (at least 300 trades on one setting, a flat result above the threshold with the bootstrap interval clear of it, and a holdout that agrees) and the start date, then fill in the results when the run ends. The weekly report checks the pass rule; it doesn't go looking for a good number. `reports/changes-2026-11.md` lists what each build changed in the data.
+
 ## Payouts and stake sizing
 
 **Payout filter.** The bridge also reads Pocket Option's asset table, so the app knows each pair's live payout and whether it's open. Only pairs paying **85% or more** are traded (`--min-payout`). Below that, signals still show but no trade is placed. The **Payouts** tab lists every OTC currency pair by current payout. Pocket Option only streams prices for pairs you open, so open a high-payout pair there to trade it. Each trade is priced at the payout it opened with.
@@ -252,6 +266,7 @@ Whether a real OTC feed has any pattern is an open question, and the answer can 
 daytrade-assist pocket --tf 30s                     # bridge + web UI + terminal output
 daytrade-assist sim --revert 0.2 --tf 1m            # instant backtest on simulated ticks
 daytrade-assist replay ticks.csv --asset EURUSD_otc --tf 15s
+daytrade-assist replay --all --tf 1m,5m --out results.csv   # batch replay of every saved pair, see "Replaying everything"
 daytrade-assist tcp 127.0.0.1:7000 --ui             # push `asset,timestamp,price` lines from anything
 daytrade-assist app --fresh-run                     # don't carry on the last session's run of losses
 daytrade-assist calibrate                           # measure what the rules reach by luck, per saved pair

@@ -71,3 +71,29 @@ What to look for in the next weekly report:
 - `status` rows with `trackZ` and the `Not calibrated` / `Calibrated` text in the Training tab; `calibration.txt` in the data folder, under a week old.
 - The claimed-vs-realised buckets (`signal.cal` on the last candle row of each pair): on this feed every bucket should still sit near 50%; a calibrated engine shows the realised rate rising with the claimed one.
 - Any trade whose `signal.best.lower` is below `signal.need`: there should be none.
+
+## Phase 4: experiment harness (4 Nov)
+
+What changed (tooling only; nothing traded live changes):
+
+- **`daytrade-assist replay --all`** replays every `ticks/*.csv` through the engine on every timeframe and trade frequency level with no live gating, from a fresh engine per pair, and writes one CSV row per trade (`pair, tf, level, time, side, rule, claimed, lower, track, step, outcome, pnl, flat, holdout`). Per configuration it prints trades, win rate, flat result per trade with a 95% bootstrap interval (1,000 resamples, fixed `--seed`), the same for the first 70% and the last 30% of each pair's time (`--holdout`), and the P&L with and without the multiplier. The last lines give the number of configurations tried and the best one, judged by standard errors above a coin flip, against the best of that many on no-edge data (every decided trade redrawn as a coin flip, 1,000 rounds). It uses `calibration.txt` from the data folder when present; `--no-calibration --no-split-proof` replays the engine as it was before Phase 3. Output is byte-identical between runs (tested).
+- **`reports/TEMPLATE-experiment.md`**: hypothesis, the exact setting, the pass rule (300+ trades on one setting, flat result above the threshold with the interval clear of it, holdout agrees, multiple-testing count), start date, results. The README's weekly-report notes say every strategy change gets one before it goes live.
+
+Replay of the saved ticks (18 pairs, 25–30 Oct, 92% payout, $10, ×2.1 up to 4 steps), before and after Phase 3:
+
+| configuration | before: trades | won | flat/trade [95%] | holdout 30% | after: trades | won | flat/trade |
+|---|---|---|---|---|---|---|---|
+| 15s Careful | 99 | 40.8% | −21.4% [−38.9, −1.1] | 34 trades, −15.3% | 0 | | |
+| 15s Active | 3,583 | 49.3% | −5.2% [−8.2, −2.0] | 1,754, −3.4% | 23 | 43.5% | −16.5% |
+| 30s Active | 1,905 | 50.1% | −3.8% [−8.1, +0.5] | 357, −9.8% | 0 | | |
+| 1m Careful | 148 | 46.9% | −9.7% [−24.7, +6.5] | 33, −21.3% | 0 | | |
+| 1m Balanced | 839 | 49.4% | −5.0% [−11.3, +1.4] | 301, −5.2% | 0 | | |
+| 1m Active | 1,686 | 51.0% | −2.0% [−6.3, +2.6] | 481, −1.8% | 0 | | |
+| 1m No track record check | 1,863 | 49.3% | −5.2% [−9.2, −1.1] | 686, −8.2% | 2 | 0% | −100% |
+| 5m Active | 407 | 54.8% | +5.2% [−3.7, +14.7] | 358, +5.7% | 0 | | |
+| 5m No track record check | 516 | 53.2% | +2.2% [−6.5, +10.6] | 418, +3.2% | 2 | 0% | |
+| all 24 configurations | 23,192 trades | | | | 93 trades | 37% | −23% |
+
+Before: 23 configurations with trades; the best (5m Active, +5.2% over 407 trades) is 1.9 standard errors above a coin flip, and the best of 23 configurations on no-edge data reaches 1.9 half the time (53rd percentile): what luck gives with this many tries. This is the same 5m hint as in the 2 Nov report, now with its multiple-testing context. After: 8 configurations with any trades, 93 trades in all across 18 pairs and 24 configurations, i.e. the calibrated engine trades about 0.1% of candles on these feeds, which is the "do not trade" answer the data called for. The 93 that remain lost (37% won), as 93 trades picked from noise would.
+
+What to look for in the next weekly report: the live trade count against the replay's (a fresh engine per pair is stricter than one with weeks of training, so live should sit somewhat above 0.1% of candles but far below October's 0.7–15%); and that every experiment file under `reports/` was written before its run.

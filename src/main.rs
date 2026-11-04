@@ -5,6 +5,7 @@ mod calibration;
 mod candle;
 mod clock;
 mod feed;
+mod harness;
 mod indicators;
 mod latency;
 mod paper;
@@ -44,6 +45,9 @@ SOURCES:
     pocket              Pocket Option bridge + web UI, with terminal output
     sim                 Simulated ticks (backtests instantly unless --realtime)
     replay <FILE>       Replay ticks from a file
+    replay --all        Replay every saved tick log through every timeframe and trade frequency
+                        level with no live gating: one CSV row per trade, bootstrap intervals,
+                        a holdout, with and without the multiplier, and a multiple-testing check
     stdin               Read ticks from stdin
     tcp <ADDR>          Listen on ADDR (e.g. 127.0.0.1:7000) and read ticks from one client
     calibrate           Measure what the rules reach by luck on random walks matched to each
@@ -102,6 +106,14 @@ OPTIONS:
     --candles <N>       Candles per walk                    [default: 3000]
     --seed <N>          [default: 1]
 
+  replay --all:
+    --tf <LIST>         Timeframes, e.g. 1m,5m              [default: all six]
+    --frequency <LIST>  Levels: careful,balanced,active,unchecked [default: all four]
+    --payout <F>        [default: 0.92]      --stake <N>    [default: 10]
+    --holdout <F>       Share of each pair's time kept as the holdout [default: 0.3]
+    --out <FILE>        Trade rows as CSV                   [default: results.csv]
+    --seed <N>          Bootstrap and permutation seed      [default: 1]
+
   sim:
     --minutes <N>       [default: 600]    --seed <N>       [default: 1]
     --step-ms <N>       [default: 250]    --price <F>      [default: 1.085]
@@ -117,6 +129,8 @@ enum Source {
     Pocket,
     Sim,
     Replay(String),
+    /// `replay --all`: the batch harness over every saved tick log.
+    ReplayAll,
     Stdin,
     Tcp(String),
     Calibrate,
@@ -159,6 +173,12 @@ pub struct Config {
     pub no_calibration: bool,
     pub calibration_runs: u32,
     pub calibration_candles: u32,
+    /// `replay --all`: timeframes and levels to try, the holdout share and the CSV file.
+    replay_tfs: Vec<i64>,
+    replay_levels: Vec<strategy::Frequency>,
+    holdout: f64,
+    out: String,
+    payout_set: bool,
     demo: bool,
     window: bool,
     sim: SimParams,
@@ -185,7 +205,11 @@ fn parse_args() -> Result<Config, String> {
             Some("app") => Source::App,
             Some("pocket") => Source::Pocket,
             Some("sim") => Source::Sim,
-            Some("replay") => Source::Replay(args.next().ok_or("replay needs a file")?),
+            Some("replay") => match args.next().as_deref() {
+                Some("--all") => Source::ReplayAll,
+                Some(file) => Source::Replay(file.to_owned()),
+                None => return Err("replay needs a file, or --all".into()),
+            },
             Some("stdin") => Source::Stdin,
             Some("tcp") => Source::Tcp(args.next().ok_or("tcp needs an address")?),
             Some("calibrate") => Source::Calibrate,
@@ -195,7 +219,8 @@ fn parse_args() -> Result<Config, String> {
         },
     };
     let bridged = matches!(source, Source::App | Source::Pocket);
-    let has_data = bridged || source == Source::Calibrate;
+    let has_data = bridged || matches!(source, Source::Calibrate | Source::ReplayAll);
+    let batch = source == Source::ReplayAll;
     let source_is_app = source == Source::App;
     let mut cfg = Config {
         quiet: source == Source::App,
@@ -231,6 +256,11 @@ fn parse_args() -> Result<Config, String> {
         no_calibration: false,
         calibration_runs: 200,
         calibration_candles: 3000,
+        replay_tfs: Vec::new(),
+        replay_levels: Vec::new(),
+        holdout: 0.3,
+        out: "results.csv".into(),
+        payout_set: false,
         demo: source_is_app,
         window: true,
         sim: SimParams {
@@ -258,8 +288,24 @@ fn parse_args() -> Result<Config, String> {
             "--asset" => cfg.asset = Some(value(&flag)?),
             "--tf" => {
                 let v = value(&flag)?;
-                cfg.period_ms = parse_tf(&v).ok_or(format!("bad timeframe `{v}`, try 15s, 1m or 5m"))?;
+                let mut tfs = Vec::new();
+                for part in v.split(',') {
+                    tfs.push(parse_tf(part).ok_or(format!("bad timeframe `{part}`, try 15s, 1m or 5m"))?);
+                }
+                if tfs.len() > 1 && !batch {
+                    return Err("--tf takes one timeframe here; the list is for replay --all".into());
+                }
+                cfg.period_ms = tfs[0];
+                cfg.replay_tfs = tfs;
             }
+            "--frequency" => {
+                let v = value(&flag)?;
+                for part in v.split(',') {
+                    cfg.replay_levels.push(strategy::Frequency::parse(part).ok_or(format!("bad level `{part}`, use careful, balanced, active or unchecked"))?);
+                }
+            }
+            "--holdout" => num!(cfg.holdout),
+            "--out" => cfg.out = value(&flag)?,
             "--history" => cfg.history = Some(value(&flag)?),
             "--record" => cfg.record = Some(value(&flag)?),
             "--ui" => cfg.ui = cfg.ui.take().or(Some(DEFAULT_UI_ADDR.into())),
@@ -271,6 +317,7 @@ fn parse_args() -> Result<Config, String> {
             "--payout" => {
                 num!(cfg.payout);
                 cfg.payout = as_fraction(cfg.payout);
+                cfg.payout_set = true;
             }
             "--min-payout" => {
                 num!(cfg.min_payout);
@@ -324,7 +371,68 @@ fn parse_args() -> Result<Config, String> {
             _ => return Err(format!("unknown option `{flag}`")),
         }
     }
+    if batch {
+        if !cfg.payout_set {
+            cfg.payout = 0.92;
+        }
+        if cfg.replay_tfs.is_empty() {
+            cfg.replay_tfs = training::TIMEFRAMES_MS.to_vec();
+        }
+        if cfg.replay_levels.is_empty() {
+            cfg.replay_levels = strategy::Frequency::ALL.to_vec();
+        }
+        if !(0.0..1.0).contains(&cfg.holdout) {
+            return Err("--holdout must be between 0 and 1".into());
+        }
+    }
     Ok(cfg)
+}
+
+/// `daytrade-assist replay --all`: every saved tick log through the harness.
+fn replay_all(cfg: &Config) -> io::Result<()> {
+    let dir = cfg.data_dir.clone().unwrap_or_else(default_data_dir);
+    let registry = Registry::default();
+    let mut files: Vec<(String, Vec<feed::Tick>)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir.join("ticks")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "csv") {
+                continue;
+            }
+            for (id, ticks) in read_backfill(BufReader::new(File::open(&path)?), None, &registry) {
+                if ticks.len() > 100 {
+                    files.push((registry.name(id), ticks));
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    if files.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("no tick logs in {}", dir.join("ticks").display())));
+    }
+    let calibration = (!cfg.no_calibration)
+        .then(|| dir.join(calibration::FILE))
+        .filter(|p| p.exists())
+        .and_then(|p| calibration::Calibration::load(&p, &cfg.params).map_err(|e| eprintln!("{e}")).ok());
+    let settings = harness::Settings {
+        tfs: cfg.replay_tfs.clone(),
+        levels: cfg.replay_levels.clone(),
+        payout: cfg.payout,
+        stake: cfg.stake,
+        holdout: cfg.holdout,
+        martingale: paper::Martingale { steps: cfg.martingale_steps, mult: cfg.martingale_mult },
+        params: cfg.params,
+        calibration,
+        seed: cfg.sim.seed,
+    };
+    eprintln!("replaying {} pairs on {} timeframes at {} levels…", files.len(), settings.tfs.len(), settings.levels.len());
+    let rows = harness::run(&settings, &files);
+    let mut csv = io::BufWriter::new(File::create(&cfg.out)?);
+    harness::write_csv(&rows, &mut csv)?;
+    csv.flush()?;
+    let mut out = io::stdout().lock();
+    harness::report(&settings, files.len(), &rows, &mut out)?;
+    writeln!(out, "{} trade rows written to {}", rows.len(), cfg.out)
 }
 
 /// Accepts payouts as either 0.85 or 85.
@@ -459,6 +567,9 @@ fn run(cfg: &'static Config) -> io::Result<()> {
     if cfg.source == Source::Calibrate {
         return calibrate(cfg);
     }
+    if cfg.source == Source::ReplayAll {
+        return replay_all(cfg);
+    }
     let registry = Arc::new(Registry::default());
     let (tx, rx) = mpsc::sync_channel::<Input>(1 << 16);
     // Ticks without an asset name (sim, plain files, stdin, tcp) belong to this one.
@@ -563,7 +674,7 @@ fn run(cfg: &'static Config) -> io::Result<()> {
             spawn_lines(BufReader::new(io::stdin()), default_asset(), registry.clone(), tx.clone());
             finite = 1;
         }
-        Source::Calibrate => unreachable!(),
+        Source::Calibrate | Source::ReplayAll => unreachable!(),
         Source::Tcp(addr) => {
             let listener = TcpListener::bind(addr)?;
             eprintln!("listening on {addr}, waiting for a tick feed…");
