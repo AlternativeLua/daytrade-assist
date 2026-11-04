@@ -106,6 +106,10 @@ OPTIONS:
     --track-half-life <N>  Picks until an old pick counts half in that record [default: 300]
     --no-split-proof    Don't require both halves of a rule's votes to clear the bar on their own
     --no-calibration    Rules need only beat break-even, ignoring calibration.txt
+    --predictor <rules|logistic>  The 24 rules (default), or one online logistic regression on the
+                        12 base signals plus candle body and range (an experiment)
+    --lr <F>            Logistic predictor's learning rate            [default: 0.05]
+    --l2 <F>            Logistic predictor's L2 shrinkage             [default: 0.001]
 
   calibrate:
     --runs <N>          Random walks per pair and timeframe [default: 200]
@@ -396,6 +400,12 @@ fn parse_args() -> Result<Config, String> {
             }
             "--no-calibration" => cfg.no_calibration = true,
             "--no-split-proof" => cfg.params.split_proof = false,
+            "--predictor" => {
+                let v = value(&flag)?;
+                cfg.params.predictor = strategy::Predictor::parse(&v).ok_or(format!("bad value `{v}` for {flag}, use rules or logistic"))?;
+            }
+            "--lr" => num!(cfg.params.lr),
+            "--l2" => num!(cfg.params.l2),
             "--runs" => num!(cfg.calibration_runs),
             "--candles" => num!(cfg.calibration_candles),
             "--keep-awake" => cfg.awake = Awake::Display,

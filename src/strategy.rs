@@ -46,9 +46,44 @@ pub const BASES: [&str; 12] = [
 pub const EXPERTS: usize = BASES.len() * 2;
 
 /// Rules alternate follow/fade: rule `2i` trades base signal `i`, `2i+1` trades against it.
+/// `EXPERTS` itself names the logistic predictor's pick.
 pub fn expert_name(i: usize) -> (&'static str, &'static str) {
+    if i >= EXPERTS {
+        return ("model", "logistic");
+    }
     (if i % 2 == 0 { "follow" } else { "fade" }, BASES[i / 2])
 }
+
+/// Which model picks the next candle's direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Predictor {
+    /// The best of the 24 rules, gated by the track record (the engine as shipped).
+    Rules,
+    /// One online logistic regression on the 12 base signals plus candle body and range.
+    Logistic,
+}
+
+impl Predictor {
+    pub fn name(self) -> &'static str {
+        match self {
+            Predictor::Rules => "rules",
+            Predictor::Logistic => "logistic",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "rules" => Some(Predictor::Rules),
+            "logistic" => Some(Predictor::Logistic),
+            _ => None,
+        }
+    }
+}
+
+/// Logistic features: the 12 base signals, the candle's body and range as z-scores, and a bias.
+pub const FEATURES: usize = BASES.len() + 3;
+/// How fast the body and range statistics adapt.
+const FEATURE_STATS_ALPHA: f64 = 0.01;
 
 const TREND_MIN: f64 = 1.0;
 /// When qualified rules disagree, hold unless one side's bound leads by this much.
@@ -124,6 +159,10 @@ pub struct Params {
     pub track_z: f64,
     /// A rule only qualifies while both halves of its votes clear the bar on their own.
     pub split_proof: bool,
+    pub predictor: Predictor,
+    /// Logistic predictor: SGD learning rate and L2 shrinkage per update.
+    pub lr: f64,
+    pub l2: f64,
 }
 
 impl Default for Params {
@@ -137,7 +176,68 @@ impl Default for Params {
             track_min: 40.0,
             track_z: 1.0,
             split_proof: true,
+            predictor: Predictor::Rules,
+            lr: 0.05,
+            l2: 0.001,
         }
+    }
+}
+
+/// Online logistic regression: one weight per feature, updated by SGD with
+/// L2 shrinkage on every decided candle. Fixed-size and `Copy` like the rest.
+#[derive(Clone, Copy, Debug)]
+struct Logistic {
+    w: [f64; FEATURES],
+    /// Features at the last close, scored against the candle that follows.
+    x: [f64; FEATURES],
+    pending: bool,
+    /// Decayed mean and variance of the body and range, for the z-scores.
+    body: (f64, f64),
+    range: (f64, f64),
+    samples: u32,
+}
+
+impl Logistic {
+    fn new() -> Self {
+        Self { w: [0.0; FEATURES], x: [0.0; FEATURES], pending: false, body: (0.0, 1e-12), range: (0.0, 1e-12), samples: 0 }
+    }
+
+    #[inline]
+    fn sigmoid(z: f64) -> f64 {
+        1.0 / (1.0 + (-z).exp())
+    }
+
+    #[inline]
+    fn zscore(stat: &mut (f64, f64), v: f64) -> f64 {
+        let (mean, var) = *stat;
+        let d = v - mean;
+        stat.0 = mean + FEATURE_STATS_ALPHA * d;
+        stat.1 = var + FEATURE_STATS_ALPHA * (d * (v - stat.0) - var);
+        (d / stat.1.max(1e-12).sqrt()).clamp(-5.0, 5.0)
+    }
+
+    /// Scores the pending features against the candle's colour, then builds
+    /// the features for the next candle and returns the probability it goes up.
+    #[inline]
+    fn update(&mut self, color: i8, bases: &[i8; BASES.len()], c: &Candle, lr: f64, l2: f64) -> f64 {
+        if self.pending && color != 0 {
+            let y = (color > 0) as u8 as f64;
+            let p = Self::sigmoid(self.w.iter().zip(&self.x).map(|(w, x)| w * x).sum());
+            let g = p - y;
+            for (w, x) in self.w.iter_mut().zip(&self.x) {
+                *w -= lr * (g * x + l2 * *w);
+            }
+            self.samples += 1;
+        }
+        for (xi, b) in self.x.iter_mut().zip(bases) {
+            *xi = *b as f64;
+        }
+        let open = if c.open > 0.0 { c.open } else { 1.0 };
+        self.x[BASES.len()] = Self::zscore(&mut self.body, (c.close - c.open) / open);
+        self.x[BASES.len() + 1] = Self::zscore(&mut self.range, (c.high - c.low) / open);
+        self.x[BASES.len() + 2] = 1.0;
+        self.pending = true;
+        Self::sigmoid(self.w.iter().zip(&self.x).map(|(w, x)| w * x).sum())
     }
 }
 
@@ -426,6 +526,8 @@ pub struct Engine {
     candles: u64,
     /// Candles that closed where they opened: refunded on Pocket Option and not scored.
     ties: u32,
+    /// The logistic predictor, learning alongside the rules; used only when selected.
+    logistic: Logistic,
 }
 
 impl Engine {
@@ -450,9 +552,16 @@ impl Engine {
             buckets: Buckets::default(),
             candles: 0,
             ties: 0,
+            logistic: Logistic::new(),
         };
         e.update_thresholds();
         e
+    }
+
+    /// The logistic predictor's weights (bases, body, range, bias) and decided candles learned from.
+    #[cfg(test)]
+    pub fn logistic(&self) -> ([f64; FEATURES], u32) {
+        (self.logistic.w, self.logistic.samples)
     }
 
     fn update_thresholds(&mut self) {
@@ -665,7 +774,7 @@ impl Engine {
             }
         }
 
-        let chosen = match (best_call, best_put) {
+        let mut chosen = match (best_call, best_put) {
             (Some(c), None) => Some(c),
             (None, Some(p)) => Some(p),
             (Some(c), Some(p)) if (c.lower - p.lower).abs() > CONFLICT_GAP => {
@@ -677,6 +786,19 @@ impl Engine {
             }
             _ => None,
         };
+        // The logistic predictor learns on every candle; when selected, its probability
+        // replaces the rules' pick, and trades once it clears the same bar.
+        let p_up = self.logistic.update(color, &bases, c, self.p.lr, self.p.l2);
+        if self.p.predictor == Predictor::Logistic {
+            let n = self.logistic.samples;
+            let (side, p) = if p_up >= 0.5 { (Side::Call, p_up) } else { (Side::Put, 1.0 - p_up) };
+            let pick = Pick { expert: EXPERTS, side, rate: p, lower: p, n: n as f64 };
+            let learning = (n as f64) < self.p.min_samples;
+            sig.learning = learning.then_some(n as f64);
+            sig.hold = Some(if learning { Hold::Learning } else { Hold::NoEdge });
+            sig.best = (!learning).then_some(pick);
+            chosen = (!learning && p > self.rule_threshold).then_some(pick);
+        }
         self.track_vote = chosen.map_or(0, |p| if p.side == Side::Call { 1 } else { -1 });
         if let Some(pick) = chosen {
             sig.best = Some(pick);
@@ -832,6 +954,35 @@ mod tests {
         assert_eq!(e.calibration(), (0.56, 0.50));
         let sig = e.on_close(&candle(0, 1.0, 1.1));
         assert_eq!((sig.need, sig.track_need), (0.58, 0.58));
+    }
+
+    #[test]
+    fn the_logistic_predictor_learns_a_pattern_and_leaves_noise_alone() {
+        let p = Params { predictor: Predictor::Logistic, ..Params::default() };
+        // The alternating feed: the next candle is always the opposite colour.
+        let mut e = Engine::new(p, 0.52);
+        let mut price = 1.0;
+        let mut right = 0;
+        for i in 0..400 {
+            let next = if i % 2 == 0 { price + 1e-4 } else { price - 1e-4 };
+            let sig = e.on_close(&candle(i, price, next));
+            let want = if next > price { Side::Put } else { Side::Call };
+            if i >= 200 {
+                right += (sig.side == Some(want)) as u32;
+            }
+            price = next;
+        }
+        assert!(right >= 190, "{right} of 200 later candles called right");
+        let (w, n) = e.logistic();
+        assert!(n >= 390 && w[0] < -0.5, "learned to fade the last candle: {w:?}");
+        let sig = e.peek(&candle(400, 1.0, 1.0001));
+        assert_eq!(sig.best.map(|b| expert_name(b.expert)), Some(("model", "logistic")));
+
+        // Noise with the calibrated bar: it trades a few candles at most.
+        let mut e = Engine::new(p, 0.52);
+        e.set_calibration(0.60, 0.0);
+        let (traded, _) = noise(&mut e, 6000);
+        assert!(traded < 120, "traded {traded} of 6000 noise candles");
     }
 
     #[test]

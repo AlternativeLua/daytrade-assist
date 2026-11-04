@@ -191,6 +191,11 @@ impl Paper {
         self.next_step() > 0
     }
 
+    /// Ends the run of losses: the next trade goes in at the base amount.
+    pub fn end_run(&mut self) {
+        self.step = 0;
+    }
+
     /// Stake the next trade would use.
     pub fn next_stake(&self) -> f64 {
         self.stake_at(self.next_step())

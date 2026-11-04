@@ -89,6 +89,8 @@ pub fn signature(p: &Params) -> String {
         "half-life {} min-samples {} track-half-life {} split-proof {} quantile {}",
         p.half_life, p.min_samples, p.track_half_life, p.split_proof, QUANTILE
     )
+    // The predictor is left out on purpose: the bars are measured on the rules and reused
+    // by the logistic predictor as its margin over break-even.
 }
 
 fn zkey(z: f64) -> i64 {

@@ -1,6 +1,6 @@
 # Daytrade Assist
 
-A desktop app that gives a CALL/PUT signal for the next candle of an OTC currency pair, reading live prices from Pocket Option. It keeps a binary-option-style paper account (fixed stake, fixed payout, one-candle expiry) so you can see whether the signals beat the break-even rate. It is for paper trading only and never places trades.
+A desktop app that gives a CALL/PUT signal for the next candle of an OTC currency pair, reading live prices from Pocket Option. It keeps a binary-option-style paper account (fixed stake, fixed payout, one-candle expiry) so you can see whether the signals beat the break-even rate, and can place those trades on your Pocket Option demo account; real money only behind two confirmations. It is an experiment in how well an AI can build a trading bot, not advice.
 
 ## Run the app
 
@@ -171,7 +171,7 @@ At an 85% payout, 2.1× recovers the earlier losses if the win comes within 3 lo
 | 3 | 81.1% |
 | 4 | 86.2% |
 
-Below 86.2% a win at the last step no longer repays the chain, so the chain's one job fails. A multiplied step is therefore only placed on a pair paying at least this setting. While a run is open, a signal on a pair paying less is skipped (the account card says so), and in auto mode another pair paying enough may take the step. Base trades still only need the minimum payout above.
+Below 86.2% a win at the last step no longer repays the chain, so the chain's one job fails. A multiplied step is therefore only placed on a pair paying at least this setting. While a run is open and another streaming pair pays that much, a signal on a pair paying less is skipped (the account card says so) and the better-paying pair takes the step. When no pair pays enough, including with a single pair on screen, the run ends and the trade goes in at the base amount: on a pair paying 85–89% the multiplier never engages, which is the point. Base trades still only need the minimum payout above.
 
 **Daily loss caps** (`--daily-loss-limit` and `--chain-loss-limit`, both default 0 = off, *Daily caps* in the app). When the day's paper P&L reaches the loss limit, or that many full runs of losses have been lost in the day, trading pauses the way **Pause** does, with the reason in the banner. The day is this computer's calendar day. Trading resumes at local midnight, or when you press **Continue**. The day's figures are kept in `run.txt`, so a restart on the same day keeps counting.
 
@@ -236,6 +236,12 @@ What the bars come out at on the default profile (one tick a second), 1m candles
 | track record's raw win rate | 0 | 0.569 | 0.521 |
 
 The raw win rate reaches further by luck than the lower bound, so under calibration the *Active* level (which judges rules by their raw rate) gets the highest bar and trades a marginal pattern less than *Careful*, not more: on a simulated 60% pattern Careful trades 72% of candles, Balanced 70%, No track record check 73%, Active 24%. The levels then differ mainly in how much track record they ask for.
+
+### One regularised predictor (experiment)
+
+`--predictor logistic` replaces the best-of-24 pick with one online logistic regression on the 12 base signals plus the candle's body and range as z-scores: 15 weights, updated by stochastic gradient descent with L2 shrinkage on every decided candle (`--lr`, default 0.05; `--l2`, default 0.001). It trades when the predicted probability clears the same bar as a rule's lower bound (break-even plus the margin, or the calibrated bar), and the track record still gates it. One model with 15 weights overfits far less than picking the best of 24 independent records, and it outputs a probability that the claimed-vs-realised panel can check. Its weights aren't saved between sessions; they relearn from the saved ticks on each start. The Rules tab keeps scoring the rules alongside.
+
+Replayed on the saved ticks (`replay --all --predictor logistic`), it is no better than the rules: on the OTC pairs the in-sample gains vanish on the holdout (1m Careful, calibrated: +8.1% per trade on the first 70%, −6.3% on the last 30%; the best of 7 configurations sits at the 91st percentile of what luck gives), and on the 5 h of real-pair ticks it lost. So the rules stay the default. The flag is there for the real-pair week.
 
 **Claimed vs realised.** The Training tab also shows, for the selected pair and timeframe, every best pick scored on the next candle (traded or not), filed by the win rate the rule claimed at the time and by the track record's rate at the time. On a feed with no pattern every row sits near 50% whatever was claimed. These buckets are saved with the training and written to the decision logs' candle rows (`signal.cal`), with the bars in force (`signal.need`, `signal.trackNeed`).
 

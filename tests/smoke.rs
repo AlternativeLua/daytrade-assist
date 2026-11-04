@@ -731,40 +731,67 @@ fn multiplied_steps_need_the_chain_payout() {
     };
     let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 600;
     let close = |k: i64| if k % 2 == 0 { 1.0852 } else { 1.0848 };
-    let candle = |k: i64| format!("EURUSD_otc,{k}.0,1.08500\nEURUSD_otc,{k}.5,{:.5}\n", close(k));
-    // 88% is enough for a base trade, but not for a multiplied step (90% by default).
-    post("/ingest", ext, "assets\nEURUSD_otc,88,1,currency,EUR/USD OTC\n");
-    post("/ingest", ext, &format!("history\n{}", (start..start + 590).map(candle).collect::<String>()));
-    post("/ingest", ext, &format!("stream\n{}", candle(start + 590)));
-    wait_for("EURUSD_otc to go live", || snapshot(&addr).contains(r#""asset":"EURUSD_otc""#));
+    let candle = |asset: &str, k: i64| format!("{asset},{k}.0,1.08500\n{asset},{k}.5,{:.5}\n", close(k));
+    let flip = |asset: &str, k: i64| format!("{asset},{k}.0,1.08500\n{asset},{k}.5,{:.5}\n", close(k - 1));
+    let history = |asset: &str| format!("history\n{}", (start..start + 590).map(|k| candle(asset, k)).collect::<String>());
+    // EUR/USD pays 88%: enough for a base trade, not for a multiplied step (90% by default). GBP/USD pays 92%.
+    post("/ingest", ext, "assets\nEURUSD_otc,88,1,currency,EUR/USD OTC\nGBPUSD_otc,92,1,currency,GBP/USD OTC\n");
+    post("/ingest", ext, &history("EURUSD_otc"));
+    post("/ingest", ext, &history("GBPUSD_otc"));
+    post("/ingest", ext, &format!("stream\nEURUSD_otc,{}.0,1.08500\nGBPUSD_otc,{}.0,1.08500\n", start + 589, start + 589));
+    wait_for("EURUSD_otc to go live", || snapshot(&addr).contains(r#""asset":"EURUSD_otc","tf""#));
     post("/api/select", Some(&ui), "asset=EURUSD_otc&tf=1");
-    post("/api/settings", Some(&ui), "mode=demo&stake=5&mult=2.1");
-    wait_for("demo trading on 1s candles", || {
+    post("/api/settings", Some(&ui), "mode=demo&stake=5&mult=2.1&auto=1&autoPick=first");
+    wait_for("auto mode", || {
         let s = snapshot(&addr);
-        s.contains(r#""tf":1,"#) && s.contains(r#""phase":"live""#) && s.contains(r#""mode":"demo""#) && s.contains(r#""chainMinPayout":0.9,"#)
+        s.contains(r#""tf":1,"#) && s.contains(r#""phase":"live""#) && s.contains(r#""auto":true"#) && s.contains(r#""chainMinPayout":0.9,"#)
     });
-    post("/ingest", ext, &format!("stream\n{}", candle(start + 591)));
+
+    // GBP/USD signals first and loses: the next trade is a multiplied step.
+    post("/ingest", ext, &format!("stream\n{}", flip("GBPUSD_otc", start + 590)));
     let first = orders();
-    assert!(first.len() == 1 && first[0].contains(",5,"), "{first:?}");
+    assert!(first.len() == 1 && first[0].contains(",GBPUSD_otc,") && first[0].contains(",5,"), "{first:?}");
     let req = first[0].split(',').nth(1).unwrap();
-    post("/ingest", ext, &format!("orders\nclosed,{req},deal-1,-5,1.0849\n"));
-
-    // The loss settles; the next signal would be a multiplied step, which 88% doesn't qualify for.
-    post("/ingest", ext, &format!("stream\n{}", candle(start + 592)));
-    wait_for("the loss and the skipped step", || {
+    post("/ingest", ext, &format!("orders\nclosed,{req},deal-1,-5,1.0848\n"));
+    post("/api/settings", Some(&ui), "paused=1");
+    wait_for("the pause", || snapshot(&addr).contains(r#""paused":true"#));
+    post("/ingest", ext, &format!("stream\nGBPUSD_otc,{}.0,1.08500\n", start + 591));
+    wait_for("the loss", || {
         let s = snapshot(&addr);
-        s.contains(r#""outcome":"LOSS""#) && s.contains(r#""inRun":true"#) && s.contains(r#""canTrade":false"#) && s.contains(r#""nextStake":10.5,"#)
+        s.contains(r#""outcome":"LOSS""#) && s.contains(r#""inRun":true"#) && s.contains(r#""nextStake":10.5,"#)
     });
-    post("/ingest", ext, &format!("stream\n{}", candle(start + 593)));
-    thread::sleep(Duration::from_millis(300));
-    assert_eq!(snapshot(&addr).matches(r#""requestId""#).count(), 1, "no order while the payout is under the chain minimum");
+    post("/api/settings", Some(&ui), "paused=0");
+    wait_for("unpaused", || snapshot(&addr).contains(r#""paused":false"#));
 
-    // Lowering the chain payout to 85% lets the step go in on the next signal.
-    post("/api/settings", Some(&ui), "chainMinPayout=85");
-    wait_for("the lower chain payout", || snapshot(&addr).contains(r#""chainMinPayout":0.85,"#) && snapshot(&addr).contains(r#""canTrade":true"#));
-    post("/ingest", ext, &format!("stream\n{}", candle(start + 594)));
+    // EUR/USD (88%) signals while GBP/USD (92%) is streaming: the step waits for a pair paying enough.
+    post("/ingest", ext, &format!("stream\n{}", candle("EURUSD_otc", start + 590)));
+    thread::sleep(Duration::from_millis(300));
+    let s = snapshot(&addr);
+    assert!(s.matches(r#""requestId""#).count() == 1 && s.contains(r#""canTrade":false"#), "{s}");
+    // GBP/USD signals: it takes the multiplied step.
+    post("/ingest", ext, &format!("stream\nGBPUSD_otc,{}.5,{:.5}\nGBPUSD_otc,{}.0,1.08500\n", start + 591, close(start + 591), start + 592));
     let next = orders();
-    assert!(next.len() == 1 && next[0].contains(",10.5,"), "{next:?}");
+    assert!(next.len() == 1 && next[0].contains(",GBPUSD_otc,") && next[0].contains(",10.5,"), "{next:?}");
+    let req = next[0].split(',').nth(1).unwrap();
+    post("/ingest", ext, &format!("orders\nclosed,{req},deal-2,-10.5,1.0848\n"));
+
+    // With only EUR/USD on screen (auto off), nothing pays the chain payout: the run ends and the
+    // trade goes in at the base amount.
+    post("/api/settings", Some(&ui), "paused=1&auto=0");
+    post("/ingest", ext, &format!("stream\nGBPUSD_otc,{}.5,{:.5}\nGBPUSD_otc,{}.0,1.08500\n", start + 592, close(start + 592), start + 593));
+    wait_for("the second loss", || {
+        let s = snapshot(&addr);
+        s.matches(r#""outcome":"LOSS""#).count() >= 4 && s.contains(r#""nextStake":22.05,"#) && s.contains(r#""auto":false"#)
+    });
+    post("/api/settings", Some(&ui), "paused=0");
+    wait_for("unpaused again", || snapshot(&addr).contains(r#""paused":false"#) && snapshot(&addr).contains(r#""canTrade":true"#));
+    post("/ingest", ext, &format!("stream\n{}", candle("EURUSD_otc", start + 591)));
+    let base = orders();
+    assert!(base.len() == 1 && base[0].contains(",EURUSD_otc,") && base[0].contains(",5,"), "{base:?}");
+    wait_for("the run to have ended", || {
+        let s = snapshot(&addr);
+        s.contains(r#""open":{"asset":"EURUSD_otc","#) && s.contains(r#""inRun":false"#) && s.contains(r#""nextStake":5,"#)
+    });
 }
 
 #[test]

@@ -971,7 +971,7 @@ function gateReason() {
   if (s2.payout == null) return 'no payout reported for this pair yet';
   if (!s2.open) return 'Pocket Option shows this pair as closed';
   if (s2.inRun && s2.payout + 1e-9 < s2.chainMinPayout && s2.payout + 1e-9 >= s2.minPayout)
-    return `payout ${pct0(s2.payout)} is under the ${pct0(s2.chainMinPayout)} a multiplied step needs (the run stays open)`;
+    return `payout ${pct0(s2.payout)} is under the ${pct0(s2.chainMinPayout)} a multiplied step needs; it waits while another pair pays that, otherwise the run ends and the trade goes in at the base amount`;
   return `payout ${pct0(s2.payout)} is under ${pct0(s2.minPayout)}`;
 }
 

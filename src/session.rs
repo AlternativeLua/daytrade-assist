@@ -1200,6 +1200,7 @@ impl Session {
     /// candle close it enters, and `bounced` whether on a tick against it.
     fn open_on(&mut self, id: AssetId, period_ms: i64, side: Side, best: Option<Pick>, t: Tick, wait_ms: i64, bounced: bool) -> bool {
         let Some((payout, _)) = self.payout_of(id) else { return false };
+        self.end_run_if_underpaid(payout);
         self.paper.payout = payout;
         let opened = self.paper.open(side, t.price, t.ts_ms.div_euclid(period_ms));
         self.paper.payout = self.payout_or_default();
@@ -1716,12 +1717,44 @@ impl Session {
         (!self.cfg.require_payout || demo).then_some((self.cfg.payout, true))
     }
 
-    /// Open, and paying at least `--min-payout`; a multiplied step also needs
-    /// `--chain-min-payout`, because below about 86% a win at the last step
-    /// no longer repays the chain.
+    /// Open, and paying at least `--min-payout`. A multiplied step also needs
+    /// `--chain-min-payout`, because below about 86% a win at the last step no
+    /// longer repays the chain: while another streaming pair pays that much,
+    /// this one waits; when none does, the run ends and the trade goes in at
+    /// the base amount instead (see `end_run_if_underpaid`).
     fn tradeable(&self, id: AssetId) -> bool {
-        let need = if self.paper.in_run() { self.cfg.min_payout.max(self.chain_min_payout) } else { self.cfg.min_payout };
-        self.payout_of(id).is_some_and(|(p, open)| open && p + 1e-9 >= need)
+        let Some((p, open)) = self.payout_of(id) else { return false };
+        if !open || p + 1e-9 < self.cfg.min_payout {
+            return false;
+        }
+        !self.paper.in_run() || self.pays_chain(p) || !self.chain_payout_available()
+    }
+
+    fn pays_chain(&self, payout: f64) -> bool {
+        payout + 1e-9 >= self.chain_min_payout.max(self.cfg.min_payout)
+    }
+
+    /// Whether some pair that may be traded now pays enough for a multiplied
+    /// step: in auto mode any streaming pair on the list of the same kind as
+    /// the one on screen, otherwise the pair on screen itself.
+    fn chain_payout_available(&self) -> bool {
+        let Some(active) = self.active else { return false };
+        let pays = |id: AssetId| self.payout_of(id).is_some_and(|(p, open)| open && self.pays_chain(p));
+        if !self.auto {
+            return pays(active);
+        }
+        let now = now_ms();
+        (0..self.series.len() as AssetId)
+            .any(|i| self.same_kind(i) && now - self.series[i as usize].seen_ms < STREAMING_MS && self.auto_allows(i) && pays(i))
+    }
+
+    /// A trade on a pair paying under the chain payout ends the run of
+    /// losses first, so it goes in at the base amount.
+    fn end_run_if_underpaid(&mut self, payout: f64) {
+        if self.paper.in_run() && !self.pays_chain(payout) {
+            self.paper.end_run();
+            self.run_on = None;
+        }
     }
 
     /// Whether the selected pair may be traded now.
@@ -1963,6 +1996,10 @@ impl Session {
             let bouncing = self.live && self.bounce_wait_ms != 0 && !auto && allowed && !late && !waiting && self.paper.open.is_none() && self.bounce.is_none();
             if let (true, Some(side), Some(id)) = (bouncing, sig.side, self.active) {
                 self.enter(id, period_ms, side, sig.best, tick);
+            }
+            if !bouncing && !auto && allowed && !late && !waiting && sig.side.is_some() && self.paper.open.is_none() {
+                let payout = self.payout_or_default();
+                self.end_run_if_underpaid(payout);
             }
             let opened = !bouncing && !auto && allowed && !late && !waiting && sig.side.is_some_and(|side| self.paper.open(side, tick.price, new_slot));
             if let (true, true, false, Some(side), Some(id)) = (waiting, allowed, late, sig.side, self.active) {

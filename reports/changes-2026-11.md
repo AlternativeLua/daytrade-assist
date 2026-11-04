@@ -31,7 +31,7 @@ Baseline from `calibration_check.py --days 30` on the logs to 30 Oct (2,484 cand
 What changed (all settings, no trading default changed except where stated):
 
 - **Chain-sized base stake**, `--chain-risk <pct>` / *Stake → % of balance per chain*. Base = balance × pct / 100 ÷ chain cost (Σ mult^k over the steps, 36.2191 at ×2.1 with 4 steps), at least 1, to the cent. Status rows carry `chainRisk` and `chainMult`; the account card shows the base and the full-chain cost. Default off (the fixed stake stays the default). Journal rows don't change; `stake` is what was staked.
-- **Minimum payout for multiplied steps**, `--chain-min-payout` / *Multiplied steps need*. Default **0.90**. This is a change to live trading at the default: after a loss, a signal on a pair paying under 90% is skipped while the run stays open (`inRun` true and `canTrade` false in the status rows, and the candle row says `traded: false`). Base trades still need only `--min-payout` (85%). Expect fewer multiplied trades on pairs paying 85–89%, and runs that wait longer for a pair at 90%+.
+- **Minimum payout for multiplied steps**, `--chain-min-payout` / *Multiplied steps need*. Default **0.90**. This is a change to live trading at the default: after a loss, a signal on a pair paying under 90% is skipped while another streaming pair pays 90%+ (`inRun` true and `canTrade` false in the status rows, and the candle row says `traded: false`), so the better-paying pair takes the step. When no pair pays enough, including with a single pair on screen, the run ends and the trade goes in at the base amount (`step: 0` on the journal row, right after a loss). Base trades still need only `--min-payout` (85%). Expect no multiplied trades on pairs paying 85–89%, and multiplied steps moving to the 90%+ pairs. (Corrected on 4 Nov: the first version skipped the signal in every case, which left a single pair under 90% unable to trade again after one loss.)
 - **Any pair may take the multiplied step**, `--chain-pair stay|any` / *After a loss, trade*. Default **any**: `heldOn` in the status rows is now null unless `stay` is chosen. Expect multiplied steps on a different pair from the loss, which October's data favoured (57.1% on 22 trades vs 46.5% on 306, far from proof).
 - **Daily loss caps**, `--daily-loss-limit <amount>` and `--chain-loss-limit <n>` / *Daily caps*, both default 0 (off). When reached, the app pauses itself (`paused` true, `dailyStop` true, `stopReason` names the cap and the day's figure), resumes at local midnight or on Continue. The day's P&L and chains lost are in `run.txt` (two new columns) and in the status rows (`dayPnl`, `dayChainsLost`). Real-money trading switches off with the pause, as Pause does.
 - The local day comes from `localtime_r` on macOS/Linux and `GetLocalTime` on Windows (`src/clock.rs`), no crate.
@@ -120,3 +120,23 @@ Replay of the saved real-pair ticks (EURUSD, EURGBP, EURCHF, AUDCAD, about 5 h e
 Bounce entry moved the 1m result up by 4–8 points per trade on every level, which is the direction the tick-level finding predicts, but the best configuration (1m Active with bounce, +1.6%) is 0.7 standard errors above a coin flip, at the 33rd percentile of what the best of 3 configurations reaches on no-edge data. **Five hours on four pairs is far too little to say anything**: the intervals are ±15 points wide and there were no 5m trades at all. With calibration on, none of these configurations trade. The week of real-pair ticks in `reports/experiment-real-pairs.md` is what would settle it; its pass rule is 300+ trades per setting with the flat result above zero on both halves.
 
 What to look for in the next weekly report: `entryWait` on auto trades (about 400 ms more than before), whether the highest-paying pair took the trade when two closed together (candle rows of the same slot), and, once the real-pair week starts, the tie rate and the open hours of each real pair in the payouts log.
+
+## Phase 6: one regularised predictor, behind a flag (4 Nov)
+
+What changed: `--predictor logistic` (default `rules`, the engine as before). An online logistic regression on the 12 base signals plus candle body and range as z-scores (15 weights with a bias), SGD with L2 shrinkage (`--lr` 0.05, `--l2` 0.001 as `Params`), trading when its probability clears the rule bar (break-even plus the margin, or the calibrated bar), still gated by the track record. `Engine` stays `Copy` and allocation-free; the model learns alongside the rules on every candle, so switching the flag costs nothing. Its pick is named `model logistic` in the journal and candle rows. Weights aren't in `training.txt`; they relearn from the saved ticks at start.
+
+Tests: the unit test learns the alternating feed (fades the last candle, 190+ of 200 later candles called right) and trades under 2% of noise candles with a calibrated bar; `sim --revert 0.3 --predictor logistic` trades 44% of candles once learned.
+
+Harness (`replay --all --tf 1m,5m --predictor logistic`), the saved OTC ticks (18 pairs, 92% payout):
+
+| configuration | bars | trades | won | flat/trade [95%] | first 70% | holdout 30% |
+|---|---|---|---|---|---|---|
+| 1m Careful | break-even, no split proof | 439 | 53.0% | +1.7% [−7.2, +10.7] | 392, +2.9% | 47, −8.0% |
+| 1m Active | break-even, no split proof | 1,831 | 51.2% | −1.7% [−6.3, +2.6] | 1,320, +0.4% | 511, −7.1% |
+| 5m Active | break-even, no split proof | 521 | 48.8% | −6.2% [−14.5, +1.7] | 132, −15.6% | 389, −3.0% |
+| 1m Careful | calibrated | 262 | 55.2% | +5.9% [−5.4, +17.6] | 222, +8.1% | 40, −6.3% |
+| 1m Active | calibrated | 427 | 53.4% | +2.6% [−6.7, +11.2] | 331, +5.3% | 96, −6.9% |
+
+Best of 8 configurations (break-even bars): the 51st percentile of what luck gives. Best of 7 (calibrated): the 91st percentile, still below the 95th that would mean anything, and every holdout is negative. On the 5 h of real-pair ticks: 1m Active 60 trades, 45.8% won, −11.9%; calibrated, 14–107 trades, 31–48% won. **Decision: the rules stay the default.** The predictor meets the "implement behind the flag, test on `--revert 0.3`, and stop" branch of the plan, since the real-pair week's data doesn't exist yet. Re-run the two harness commands above on that week's ticks before considering it further.
+
+Also in this commit: the Phase 2 chain-payout correction (see the Phase 2 entry).
