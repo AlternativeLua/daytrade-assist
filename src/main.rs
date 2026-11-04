@@ -2,6 +2,7 @@
 mod app;
 mod bridge;
 mod candle;
+mod clock;
 mod feed;
 mod indicators;
 mod latency;
@@ -54,11 +55,17 @@ OPTIONS:
     --record <FILE>     Append every incoming tick to FILE (use it as --history next time)
     --stake <N>         Base paper stake per trade       [default: 10]
     --stake-pct <F>     Stake this % of the balance instead (a run of losses multiplies its first stake)
+    --chain-risk <F>    Stake so that a full run of losses costs this % of the balance (0 = off) [default: 0]
     --payout <F>        Payout on a win when the feed doesn't report one, 0.85 or 85 [default: 0.85]
     --min-payout <F>    Don't trade pairs paying less than this [default: 0.85]
     --martingale <N>    After a loss, multiply the stake, up to N losses in a row,
                         then go back to the base stake; 0 = fixed stake [default: 4]
     --martingale-mult <F>  Stake multiplier after each loss   [default: 2.1]
+    --chain-min-payout <F>  Only place a multiplied step on a pair paying at least this [default: 0.90]
+    --chain-pair <stay|any>  After a loss, keep the multiplied step on the pair that lost,
+                        or let any pair take it (auto mode)   [default: any]
+    --daily-loss-limit <N>  Pause for the day after losing this much on paper (0 = off) [default: 0]
+    --chain-loss-limit <N>  Pause for the day after this many full runs of losses (0 = off) [default: 0]
     --loss-limit <N>    Real-money losses after which real trading turns itself off [default: 100]
     --balance <N>       Starting paper balance           [default: 1000]
     --digits <N>        Price decimals to print          [default: 5]
@@ -123,6 +130,11 @@ pub struct Config {
     pub data_dir: Option<PathBuf>,
     pub martingale_steps: u32,
     pub martingale_mult: f64,
+    pub chain_risk: f64,
+    pub chain_min_payout: f64,
+    pub chain_pair: paper::ChainPair,
+    pub daily_loss_limit: f64,
+    pub chain_loss_limit: u32,
     pub min_payout: f64,
     pub loss_limit: f64,
     /// Live feeds must report a payout before their pairs are traded.
@@ -187,6 +199,11 @@ fn parse_args() -> Result<Config, String> {
         data_dir: bridged.then(default_data_dir),
         martingale_steps: 4,
         martingale_mult: 2.1,
+        chain_risk: 0.0,
+        chain_min_payout: 0.90,
+        chain_pair: paper::ChainPair::Any,
+        daily_loss_limit: 0.0,
+        chain_loss_limit: 0,
         min_payout: 0.85,
         loss_limit: 100.0,
         require_payout: bridged,
@@ -240,6 +257,17 @@ fn parse_args() -> Result<Config, String> {
             "--martingale" => num!(cfg.martingale_steps),
             "--loss-limit" => num!(cfg.loss_limit),
             "--martingale-mult" => num!(cfg.martingale_mult),
+            "--chain-risk" => num!(cfg.chain_risk),
+            "--chain-min-payout" => {
+                num!(cfg.chain_min_payout);
+                cfg.chain_min_payout = as_fraction(cfg.chain_min_payout);
+            }
+            "--chain-pair" => {
+                let v = value(&flag)?;
+                cfg.chain_pair = paper::ChainPair::parse(&v).ok_or(format!("bad value `{v}` for {flag}, use stay or any"))?;
+            }
+            "--daily-loss-limit" => num!(cfg.daily_loss_limit),
+            "--chain-loss-limit" => num!(cfg.chain_loss_limit),
             "--balance" => num!(cfg.balance),
             "--digits" => num!(cfg.digits),
             "--z" => num!(cfg.params.z),

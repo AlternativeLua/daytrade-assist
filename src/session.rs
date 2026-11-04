@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 
 use crate::Config;
 use crate::candle::{Candle, MIN_PERIOD_MS};
+use crate::clock;
 use crate::feed::{AssetId, Input, OrderResult, Registry, Tick, TradeMode};
 use crate::latency::{Histogram, Ns};
-use crate::paper::{Martingale, Outcome, Paper, Settlement, Trade};
+use crate::paper::{ChainPair, Martingale, Outcome, Paper, Settlement, Trade};
 use crate::power::{Awake, KeepAwake};
 use crate::strategy::{EXPERTS, Engine, Frequency, Hold, Params, Pick, Side, Signal, expert_name};
 use crate::feed::now_ms;
@@ -75,11 +76,17 @@ pub struct RunState {
     pub base: f64,
     /// Pair and timeframe the run is held on, for auto mode.
     pub on: Option<(String, i64)>,
+    /// The local day the counters below are for, as days since 1970-01-01.
+    pub day: i64,
+    /// Paper P&L of that day, for the daily loss cap.
+    pub day_pnl: f64,
+    /// Full runs of losses that day, for the chain loss cap.
+    pub day_chains_lost: u32,
 }
 
 impl RunState {
-    /// `step  base  asset  period_ms`, tab-separated; the last two are empty
-    /// when no pair holds the run.
+    /// `step  base  asset  period_ms  day  day_pnl  chains_lost`, tab-separated;
+    /// asset and period are empty when no pair holds the run.
     pub fn load(path: &Path) -> Option<Self> {
         let text = fs::read_to_string(path).ok()?;
         let mut f = text.trim_end().split('\t');
@@ -89,12 +96,19 @@ impl RunState {
             (Some(asset), Some(tf)) if !asset.is_empty() => Some((asset.to_owned(), tf.trim().parse().ok()?)),
             _ => None,
         };
-        Some(Self { step, base, on })
+        let mut num = |default: f64| f.next().and_then(|v| v.trim().parse::<f64>().ok()).filter(|x| x.is_finite()).unwrap_or(default);
+        let day = num(0.0) as i64;
+        let day_pnl = num(0.0);
+        let day_chains_lost = num(0.0).max(0.0) as u32;
+        Some(Self { step, base, on, day, day_pnl, day_chains_lost })
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let (asset, tf) = self.on.as_ref().map_or((String::new(), String::new()), |(a, tf)| (a.clone(), tf.to_string()));
-        fs::write(path, format!("{}\t{}\t{asset}\t{tf}\n", self.step, self.base))
+        fs::write(
+            path,
+            format!("{}\t{}\t{asset}\t{tf}\t{}\t{}\t{}\n", self.step, self.base, self.day, self.day_pnl, self.day_chains_lost),
+        )
     }
 }
 
@@ -184,8 +198,21 @@ pub struct Session {
     replay_candles: Vec<Candle>,
     /// Latest payout and open flag per asset, as reported by the feed.
     payouts: HashMap<AssetId, (f64, bool)>,
-    can_trade: bool,
     martingale: Martingale,
+    /// Payout a pair must pay for a multiplied step to be placed on it.
+    chain_min_payout: f64,
+    /// Which pair takes the multiplied step after a loss in auto mode.
+    chain_pair: ChainPair,
+    /// Paper losses in a local day after which trading pauses until midnight; 0 is off.
+    daily_loss_limit: f64,
+    /// Full runs of losses in a local day after which trading pauses until midnight; 0 is off.
+    chain_loss_limit: u32,
+    /// The local day the counters below are for.
+    day: i64,
+    day_pnl: f64,
+    day_chains_lost: u32,
+    /// Paused by a daily cap, so midnight or Continue resumes it.
+    daily_stop: bool,
     /// Strategy settings, with the trade frequency the UI last chose.
     params: Params,
     /// Where the chosen trade frequency is kept between sessions.
@@ -253,6 +280,7 @@ impl Session {
         };
         let mut paper = Paper::new(cfg.balance, cfg.stake, cfg.payout, martingale);
         paper.stake_pct = cfg.stake_pct;
+        paper.chain_risk = cfg.chain_risk;
         let record = match &cfg.record {
             Some(path) => Some(BufWriter::new(
                 OpenOptions::new()
@@ -267,7 +295,12 @@ impl Session {
         let balance_path = cfg.data_dir.as_ref().map(|d| d.join("pocket-option-balance.txt"));
         let frequency_path = cfg.data_dir.as_ref().map(|d| d.join("trade-frequency.txt"));
         let run_path = cfg.data_dir.as_ref().map(|d| d.join("run.txt"));
-        let pending_run = run_path.as_deref().filter(|_| !cfg.fresh_run).and_then(RunState::load).filter(|r| r.step > 0);
+        let saved_run = run_path.as_deref().filter(|_| !cfg.fresh_run).and_then(RunState::load);
+        let (day, _) = clock::local_day();
+        // The day's losses carry over a restart on the same day; the step waits for the live account.
+        let today = saved_run.as_ref().filter(|r| r.day == day);
+        let (day_pnl, day_chains_lost) = today.map_or((0.0, 0), |r| (r.day_pnl, r.day_chains_lost));
+        let pending_run = saved_run.filter(|r| r.step > 0);
         let saved_frequency = frequency_path
             .as_deref()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -306,8 +339,15 @@ impl Session {
             live: true,
             replay_candles: Vec::new(),
             payouts: HashMap::new(),
-            can_trade: true,
             martingale,
+            chain_min_payout: cfg.chain_min_payout,
+            chain_pair: cfg.chain_pair,
+            daily_loss_limit: cfg.daily_loss_limit,
+            chain_loss_limit: cfg.chain_loss_limit,
+            day,
+            day_pnl,
+            day_chains_lost,
+            daily_stop: false,
             params,
             frequency_path,
             stake: cfg.stake,
@@ -406,6 +446,28 @@ impl Session {
                     if let Some(pct) = change.stake_pct {
                         self.stake_pct = pct;
                         self.paper.stake_pct = pct;
+                        if pct > 0.0 {
+                            self.paper.chain_risk = 0.0;
+                        }
+                    }
+                    if let Some(risk) = change.chain_risk {
+                        self.paper.chain_risk = risk;
+                        if risk > 0.0 {
+                            self.stake_pct = 0.0;
+                            self.paper.stake_pct = 0.0;
+                        }
+                    }
+                    if let Some(p) = change.chain_min_payout {
+                        self.chain_min_payout = p;
+                    }
+                    if let Some(c) = change.chain_pair {
+                        self.chain_pair = c;
+                    }
+                    if let Some(l) = change.daily_loss_limit {
+                        self.daily_loss_limit = l;
+                    }
+                    if let Some(n) = change.chain_loss_limit {
+                        self.chain_loss_limit = n;
                     }
                     if let Some(limit) = change.loss_limit {
                         self.loss_limit = limit;
@@ -432,6 +494,11 @@ impl Session {
                     }
                     if let Some(paused) = change.paused {
                         self.paused = paused;
+                        // Continue after a daily cap resumes the day; the cap counts on.
+                        if !paused && self.daily_stop {
+                            self.daily_stop = false;
+                            self.stop_reason = None;
+                        }
                     }
                     if let Some(awake) = change.awake {
                         self.set_awake(awake);
@@ -647,6 +714,7 @@ impl Session {
     /// results, stalled trades, pair following, log flushing and training saves.
     fn housekeeping(&mut self) -> io::Result<()> {
         self.last_housekeeping = Instant::now();
+        self.roll_day();
         self.result_overdue();
         self.drop_stale_trade();
         self.follow_streaming()?;
@@ -828,6 +896,7 @@ impl Session {
             self.count_real(profit);
         }
         self.run_on = (self.paper.step > 0).then_some(m.on);
+        self.count_day(&s);
         self.report_settled(s, None, m.on);
         self.open_deferred();
     }
@@ -855,7 +924,7 @@ impl Session {
         let Some(d) = self.deferred.take() else { return };
         let Some(t) = self.series.get(d.id as usize).and_then(|s| s.ticks.back().copied()) else { return };
         let fresh = t.ts_ms.div_euclid(d.period_ms) == d.slot && !late_entry(t.ts_ms, d.period_ms);
-        let allowed = if self.auto { self.auto_may_trade(d.id, d.period_ms) } else { self.active == Some(d.id) && self.can_trade };
+        let allowed = if self.auto { self.auto_may_trade(d.id, d.period_ms) } else { self.active == Some(d.id) && self.can_trade() };
         if fresh && allowed && !self.paused && self.paper.open.is_none() && d.period_ms == self.learner.agg.period_ms() {
             self.open_on(d.id, d.period_ms, d.side, d.best, t);
         }
@@ -900,7 +969,65 @@ impl Session {
         if std::mem::replace(&mut self.open_mirror, TradeMode::Off) == TradeMode::Real {
             self.count_real(s.pnl);
         }
+        // History replays trade on paper for the backtest figure; only live trades count toward the day.
+        if self.live {
+            self.count_day(&s);
+        }
         Some(s)
+    }
+
+    /// Counts a settlement toward the day's loss caps, and pauses trading
+    /// for the rest of the local day when one is reached, the way Pause does.
+    fn count_day(&mut self, s: &Settlement) {
+        self.roll_day();
+        self.day_pnl += s.pnl;
+        if s.outcome == Outcome::Loss && self.martingale.steps > 0 && s.trade.step >= self.martingale.steps {
+            self.day_chains_lost += 1;
+        }
+        if self.paused {
+            return;
+        }
+        let reason = if self.daily_loss_limit > 0.0 && self.day_pnl <= -self.daily_loss_limit {
+            Some(format!(
+                "paused by the daily loss limit: lost {:.2} today, the limit is {:.2}. Trading resumes at midnight, or press Continue",
+                -self.day_pnl, self.daily_loss_limit
+            ))
+        } else if self.chain_loss_limit > 0 && self.day_chains_lost >= self.chain_loss_limit {
+            Some(format!(
+                "paused by the chain loss limit: {} full run{} of losses today, the limit is {}. Trading resumes at midnight, or press Continue",
+                self.day_chains_lost,
+                if self.day_chains_lost == 1 { "" } else { "s" },
+                self.chain_loss_limit
+            ))
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.paused = true;
+            self.daily_stop = true;
+            self.stop_reason = Some(reason);
+            if self.mode == TradeMode::Real {
+                self.mode = TradeMode::Off;
+            }
+        }
+    }
+
+    /// Starts the day's counters over at local midnight, and resumes trading
+    /// a daily cap paused.
+    fn roll_day(&mut self) {
+        let (day, _) = clock::local_day();
+        if day == self.day {
+            return;
+        }
+        self.day = day;
+        self.day_pnl = 0.0;
+        self.day_chains_lost = 0;
+        if self.daily_stop {
+            self.daily_stop = false;
+            self.paused = false;
+            self.stop_reason = None;
+            self.push_status();
+        }
     }
 
     /// Shows, journals and prints a settlement.
@@ -935,6 +1062,9 @@ impl Session {
     /// there: same timeframe, still streaming, open and paying enough.
     /// Otherwise the multiplied stake goes to whichever pair signals next.
     fn held_run(&self) -> Option<(AssetId, i64)> {
+        if self.chain_pair == ChainPair::Any {
+            return None;
+        }
         let (id, period_ms) = self.run_on.filter(|_| self.paper.in_run())?;
         let streaming = now_ms() - self.series[id as usize].seen_ms < 2 * period_ms + 10_000;
         let ok = period_ms == self.learner.agg.period_ms() && streaming && self.tradeable(id) && self.auto_allows(id);
@@ -1183,9 +1313,17 @@ impl Session {
         (!self.cfg.require_payout || demo).then_some((self.cfg.payout, true))
     }
 
-    /// Open, and paying at least `--min-payout`.
+    /// Open, and paying at least `--min-payout`; a multiplied step also needs
+    /// `--chain-min-payout`, because below about 86% a win at the last step
+    /// no longer repays the chain.
     fn tradeable(&self, id: AssetId) -> bool {
-        self.payout_of(id).is_some_and(|(p, open)| open && p + 1e-9 >= self.cfg.min_payout)
+        let need = if self.paper.in_run() { self.cfg.min_payout.max(self.chain_min_payout) } else { self.cfg.min_payout };
+        self.payout_of(id).is_some_and(|(p, open)| open && p + 1e-9 >= need)
+    }
+
+    /// Whether the selected pair may be traded now.
+    fn can_trade(&self) -> bool {
+        self.active.is_some_and(|id| self.tradeable(id))
     }
 
     fn payout_or_default(&self) -> f64 {
@@ -1198,7 +1336,6 @@ impl Session {
         let payout = self.payout_or_default();
         self.paper.payout = payout;
         self.learner.engine.set_breakeven(1.0 / (1.0 + payout));
-        self.can_trade = self.active.is_some_and(|id| self.tradeable(id));
         // Background learners decide auto mode's trades, so each needs its own pair's break-even.
         let breakevens: Vec<f64> = self.series.iter().map(|s| self.breakeven_for(&s.name)).collect();
         for (s, be) in self.series.iter_mut().zip(breakevens) {
@@ -1228,6 +1365,9 @@ impl Session {
             step: self.paper.step,
             base: self.paper.run_base(),
             on: self.run_on.and_then(|(id, tf)| self.series.get(id as usize).map(|s| (s.name.clone(), tf))),
+            day: self.day,
+            day_pnl: self.day_pnl,
+            day_chains_lost: self.day_chains_lost,
         };
         if self.saved_run.as_ref() == Some(&state) {
             return;
@@ -1251,9 +1391,19 @@ impl Session {
                 stake: self.stake,
                 stake_pct: self.stake_pct,
                 base_amount: self.paper.base_amount(),
+                chain_risk: self.paper.chain_risk,
+                chain_mult: self.paper.chain_cost(),
+                chain_min_payout: self.chain_min_payout,
+                chain_pair: self.chain_pair,
+                in_run: self.paper.in_run(),
+                daily_loss_limit: self.daily_loss_limit,
+                chain_loss_limit: self.chain_loss_limit,
+                day_pnl: self.day_pnl,
+                day_chains_lost: self.day_chains_lost,
+                daily_stop: self.daily_stop,
                 payout: known.map(|(p, _)| p),
                 open: known.is_some_and(|(_, open)| open),
-                can_trade: self.can_trade,
+                can_trade: self.can_trade(),
                 min_payout: self.cfg.min_payout,
                 next_stake: self.paper.next_stake(),
                 can_afford: self.paper.can_afford(),
@@ -1334,6 +1484,7 @@ impl Session {
         let balance = self.synced_balance().unwrap_or(self.balance);
         let mut paper = Paper::new(balance, self.stake, self.payout_or_default(), self.martingale);
         paper.stake_pct = self.stake_pct;
+        paper.chain_risk = self.paper.chain_risk;
         paper
     }
 
@@ -1396,7 +1547,7 @@ impl Session {
             let settled_rule = settled.and_then(|_| self.open_pick.take());
             let new_slot = self.learner.agg.slot(tick.ts_ms);
             // Payout gating and pausing only apply live; history replays show what the rules would do.
-            let allowed = !self.live || (self.can_trade && !self.paused);
+            let allowed = !self.live || (self.can_trade() && !self.paused);
             let late = self.live && late_entry(tick.ts_ms, period_ms);
             let waiting = !auto && self.live && sig.side.is_some() && self.awaiting_result();
             let opened = !auto && allowed && !late && !waiting && sig.side.is_some_and(|side| self.paper.open(side, tick.price, new_slot));
@@ -1772,11 +1923,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("da-run-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("run.txt");
-        let held = RunState { step: 3, base: 12.5, on: Some(("EURUSD_otc".into(), 60_000)) };
+        let held = RunState { step: 3, base: 12.5, on: Some(("EURUSD_otc".into(), 60_000)), day: 20_760, day_pnl: -312.5, day_chains_lost: 2 };
         held.save(&path).unwrap();
         assert_eq!(RunState::load(&path), Some(held));
-        let free = RunState { step: 1, base: 100.0, on: None };
+        let free = RunState { step: 1, base: 100.0, on: None, day: 0, day_pnl: 0.0, day_chains_lost: 0 };
         free.save(&path).unwrap();
+        assert_eq!(RunState::load(&path), Some(free.clone()));
+        // A file from before the day counters still loads.
+        fs::write(&path, "1\t100\t\t\n").unwrap();
         assert_eq!(RunState::load(&path), Some(free));
         fs::write(&path, "x\ty\n").unwrap();
         assert_eq!(RunState::load(&path), None);

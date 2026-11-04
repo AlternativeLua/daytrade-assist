@@ -61,6 +61,16 @@ pub struct SettingsChange {
     pub stake: Option<f64>,
     /// Stake as a % of the balance; 0 goes back to the fixed `stake`.
     pub stake_pct: Option<f64>,
+    /// Stake so that a full run of losses costs this % of the balance; 0 turns it off.
+    pub chain_risk: Option<f64>,
+    /// Payout a pair must pay for a multiplied step to be placed on it.
+    pub chain_min_payout: Option<f64>,
+    /// Which pair takes the multiplied step after a loss in auto mode.
+    pub chain_pair: Option<crate::paper::ChainPair>,
+    /// Paper losses in a day after which trading pauses until midnight; 0 turns it off.
+    pub daily_loss_limit: Option<f64>,
+    /// Full runs of losses in a day after which trading pauses until midnight; 0 turns it off.
+    pub chain_loss_limit: Option<u32>,
     pub mode: Option<TradeMode>,
     pub paused: Option<bool>,
     /// Real-money losses (in account currency) after which real trading switches itself off.

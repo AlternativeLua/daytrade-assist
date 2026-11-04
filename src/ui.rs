@@ -15,7 +15,7 @@ use std::time::Duration;
 use crate::candle::Candle;
 use crate::feed::{AssetCache, Input, OrderResult, Registry, SettingsChange, Tick, TradeMode, now_ms, parse_line};
 use crate::latency::Histogram;
-use crate::paper::{Outcome, Settlement, Trade};
+use crate::paper::{ChainPair, Outcome, Settlement, Trade};
 use crate::power::Awake;
 use crate::strategy::{EXPERTS, Frequency, Pick, Record, RuleScore, Side, Signal, Track, expert_name};
 
@@ -194,6 +194,20 @@ pub struct Status {
     pub stake_pct: f64,
     /// What the next run of trades starts at.
     pub base_amount: f64,
+    /// % of the balance a full run of losses may cost; 0 when stakes aren't sized that way.
+    pub chain_risk: f64,
+    /// What a full run of losses costs, as a multiple of the base amount.
+    pub chain_mult: f64,
+    pub chain_min_payout: f64,
+    pub chain_pair: ChainPair,
+    /// Whether the next trade continues a run of losses at a multiplied stake.
+    pub in_run: bool,
+    pub daily_loss_limit: f64,
+    pub chain_loss_limit: u32,
+    pub day_pnl: f64,
+    pub day_chains_lost: u32,
+    /// Paused by a daily cap.
+    pub daily_stop: bool,
     pub payout: Option<f64>,
     pub open: bool,
     pub can_trade: bool,
@@ -575,6 +589,11 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                 frequency: form.get("frequency").and_then(|f| Frequency::parse(f)),
                 stake: num("stake").filter(|s| *s >= 1.0 && *s <= 1_000_000.0),
                 stake_pct: num("stakePct").filter(|p| (0.0..=100.0).contains(p)),
+                chain_risk: num("chainRisk").filter(|p| (0.0..=100.0).contains(p)),
+                chain_min_payout: num("chainMinPayout").map(|p| if p > 1.0 { p / 100.0 } else { p }).filter(|p| (0.0..=1.0).contains(p)),
+                chain_pair: form.get("chainPair").and_then(|v| ChainPair::parse(v)),
+                daily_loss_limit: num("dailyLossLimit").filter(|l| *l >= 0.0),
+                chain_loss_limit: form.get("chainLossLimit").and_then(|v| v.parse::<u32>().ok()).filter(|n| *n <= 1000),
                 mode: match form.get("mode").map(String::as_str) {
                     Some("off") => Some(TradeMode::Off),
                     Some("demo") => Some(TradeMode::Demo),
@@ -1131,7 +1150,7 @@ impl Hub {
                 let previous = std::mem::take(&mut self.status);
                 self.auto = st.auto;
                 self.status = format!(
-                    r#"{{"mode":"{}","paused":{},"lossLimit":{},"realPnl":{},"stopReason":{},"stake":{},"stakePct":{},"baseAmount":{},"payout":{},"open":{},"canTrade":{},"minPayout":{},"nextStake":{},"canAfford":{},"step":{},"resumedStep":{},"steps":{},"mult":{},"z":{},"trackZ":{},"trackMin":{},"frequency":{},"awake":"{}","awakeOk":{},"auto":{},"autoPairs":{},"heldOn":{},"autoList":[{}],"balance":{},"startBalance":{},"sync":{},"poDemo":{},"poReal":{}}}"#,
+                    r#"{{"mode":"{}","paused":{},"lossLimit":{},"realPnl":{},"stopReason":{},"stake":{},"stakePct":{},"baseAmount":{},"chainRisk":{},"chainMult":{},"chainMinPayout":{},"chainPair":"{}","inRun":{},"dailyLossLimit":{},"chainLossLimit":{},"dayPnl":{},"dayChainsLost":{},"dailyStop":{},"payout":{},"open":{},"canTrade":{},"minPayout":{},"nextStake":{},"canAfford":{},"step":{},"resumedStep":{},"steps":{},"mult":{},"z":{},"trackZ":{},"trackMin":{},"frequency":{},"awake":"{}","awakeOk":{},"auto":{},"autoPairs":{},"heldOn":{},"autoList":[{}],"balance":{},"startBalance":{},"sync":{},"poDemo":{},"poReal":{}}}"#,
                     st.mode.name(),
                     st.paused,
                     num(st.loss_limit),
@@ -1140,6 +1159,16 @@ impl Hub {
                     num(st.stake),
                     num(st.stake_pct),
                     num(st.base_amount),
+                    num(st.chain_risk),
+                    num(st.chain_mult),
+                    num(st.chain_min_payout),
+                    st.chain_pair.name(),
+                    st.in_run,
+                    num(st.daily_loss_limit),
+                    st.chain_loss_limit,
+                    num(st.day_pnl),
+                    st.day_chains_lost,
+                    st.daily_stop,
                     st.payout.map_or("null".into(), num),
                     st.open,
                     st.can_trade,

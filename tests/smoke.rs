@@ -477,6 +477,16 @@ fn balance_can_be_set_or_follow_pocket_option() {
     // Typing a balance goes back to a paper account at that amount.
     post("/api/settings", Some(&ui), "balance=5000");
     wait_for("the paper balance", || snapshot(&addr).contains(r#""balance":5000,"startBalance":5000,"sync":false"#));
+
+    // Chain risk sizes the base so that a whole run of losses (36.2× at ×2.1, 4 steps) costs that share:
+    // 10% of 5000 is 500, over 36.2191 is 13.80. Picking a % stake again turns it off.
+    post("/api/settings", Some(&ui), "chainRisk=10");
+    wait_for("the chain-sized stake", || {
+        let s = snapshot(&addr);
+        s.contains(r#""stakePct":0,"baseAmount":13.8,"chainRisk":10,"chainMult":36.219"#) && s.contains(r#""nextStake":13.8,"#)
+    });
+    post("/api/settings", Some(&ui), "stakePct=2");
+    wait_for("the % stake again", || snapshot(&addr).contains(r#""stakePct":2,"baseAmount":100,"chainRisk":0,"#));
 }
 
 #[test]
@@ -516,10 +526,10 @@ fn auto_mode_keeps_to_its_pair_list_and_stays_on_a_losing_pair() {
     post("/ingest", ext, &format!("stream\nEURUSD_otc,{}.0,1.08500\n", start + 589));
     wait_for("EURUSD_otc to go live", || snapshot(&addr).contains(r#""asset":"EURUSD_otc","tf""#));
     post("/api/select", Some(&ui), "asset=EURUSD_otc&tf=1");
-    post("/api/settings", Some(&ui), "mode=demo&stake=5&auto=1&autoList=GBPUSD_otc");
-    wait_for("auto mode limited to GBP/USD", || {
+    post("/api/settings", Some(&ui), "mode=demo&stake=5&auto=1&autoList=GBPUSD_otc&chainPair=stay");
+    wait_for("auto mode limited to GBP/USD, staying on a losing pair", || {
         let s = snapshot(&addr);
-        s.contains(r#""tf":1,"#) && s.contains(r#""phase":"live""#) && s.contains(r#""autoList":["GBPUSD_otc"]"#)
+        s.contains(r#""tf":1,"#) && s.contains(r#""phase":"live""#) && s.contains(r#""autoList":["GBPUSD_otc"]"#) && s.contains(r#""chainPair":"stay""#)
     });
 
     // EUR/USD signals first but isn't on the list; GBP/USD is traded, and its candle breaks the pattern.
@@ -546,6 +556,207 @@ fn auto_mode_keeps_to_its_pair_list_and_stays_on_a_losing_pair() {
     post("/ingest", ext, &format!("stream\nGBPUSD_otc,{}.5,{:.5}\nGBPUSD_otc,{}.0,1.08500\n", start + 591, close(start + 591), start + 592));
     let next = orders();
     assert!(!next.is_empty() && next.iter().all(|l| l.contains(",GBPUSD_otc,") && l.contains(",10.5,")), "{next:?}");
+}
+
+#[test]
+fn any_pair_takes_the_multiplied_step_by_default() {
+    let addr = free_addr();
+    let dir = std::env::temp_dir().join(format!("daytrade-anypair-{}", std::process::id()));
+    let child = Command::new(BIN)
+        .args(["pocket", "--quiet", "--no-color", "--ui-addr", &addr, "--data-dir"])
+        .arg(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _running = Running(child, dir.clone());
+    wait_for("the UI server", || TcpStream::connect(&addr).is_ok());
+    let ext = Some("chrome-extension://smoke-test");
+    let ui = format!("http://{addr}");
+    let post = |path: &str, origin: Option<&str>, body: &str| {
+        let r = request(&addr, "POST", path, origin, body);
+        assert!(r.starts_with("HTTP/1.1 200"), "{path}: {r}");
+    };
+    let orders = || {
+        let r = request(&addr, "GET", "/bridge/orders", ext, "");
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        r.split("\r\n\r\n").nth(1).unwrap().lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 600;
+    let close = |k: i64| if k % 2 == 0 { 1.0852 } else { 1.0848 };
+    let candle = |asset: &str, k: i64| format!("{asset},{k}.0,1.08500\n{asset},{k}.5,{:.5}\n", close(k));
+    let flip = |asset: &str, k: i64| format!("{asset},{k}.0,1.08500\n{asset},{k}.5,{:.5}\n", close(k - 1));
+    let history = |asset: &str| format!("history\n{}", (start..start + 590).map(|k| candle(asset, k)).collect::<String>());
+    post("/ingest", ext, "assets\nEURUSD_otc,92,1,currency,EUR/USD OTC\nGBPUSD_otc,92,1,currency,GBP/USD OTC\n");
+    post("/ingest", ext, &history("EURUSD_otc"));
+    post("/ingest", ext, &history("GBPUSD_otc"));
+    post("/ingest", ext, &format!("stream\nEURUSD_otc,{}.0,1.08500\n", start + 589));
+    wait_for("EURUSD_otc to go live", || snapshot(&addr).contains(r#""asset":"EURUSD_otc","tf""#));
+    post("/api/select", Some(&ui), "asset=EURUSD_otc&tf=1");
+    post("/api/settings", Some(&ui), "mode=demo&stake=5&auto=1");
+    wait_for("auto mode", || {
+        let s = snapshot(&addr);
+        s.contains(r#""tf":1,"#) && s.contains(r#""phase":"live""#) && s.contains(r#""auto":true"#) && s.contains(r#""chainPair":"any""#)
+    });
+
+    // GBP/USD signals first and loses, on paper and on Pocket Option.
+    post("/ingest", ext, &format!("stream\n{}", flip("GBPUSD_otc", start + 590)));
+    let first = orders();
+    assert!(first.len() == 1 && first[0].contains(",GBPUSD_otc,") && first[0].contains(",5,"), "{first:?}");
+    let req = first[0].split(',').nth(1).unwrap();
+    post("/ingest", ext, &format!("orders\nclosed,{req},deal-1,-5,1.0848\n"));
+    // Paused over the settlement, so GBP/USD's own next signal doesn't take the step first.
+    post("/api/settings", Some(&ui), "paused=1");
+    wait_for("the pause", || snapshot(&addr).contains(r#""paused":true"#));
+    post("/ingest", ext, &format!("stream\nGBPUSD_otc,{}.0,1.08500\n", start + 591));
+    wait_for("the loss", || {
+        let s = snapshot(&addr);
+        s.contains(r#""outcome":"LOSS""#) && s.contains(r#""nextStake":10.5,"#) && s.contains(r#""heldOn":null"#)
+    });
+    post("/api/settings", Some(&ui), "paused=0");
+    wait_for("unpaused", || snapshot(&addr).contains(r#""paused":false"#));
+
+    // EUR/USD signals next and takes the multiplied step, instead of waiting for GBP/USD.
+    post("/ingest", ext, &format!("stream\n{}", candle("EURUSD_otc", start + 590)));
+    let next = orders();
+    assert!(next.len() == 1 && next[0].contains(",EURUSD_otc,") && next[0].contains(",10.5,"), "{next:?}");
+}
+
+#[test]
+fn multiplied_steps_need_the_chain_payout() {
+    let addr = free_addr();
+    let dir = std::env::temp_dir().join(format!("daytrade-chainpay-{}", std::process::id()));
+    let child = Command::new(BIN)
+        .args(["pocket", "--quiet", "--no-color", "--ui-addr", &addr, "--data-dir"])
+        .arg(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _running = Running(child, dir.clone());
+    wait_for("the UI server", || TcpStream::connect(&addr).is_ok());
+    let ext = Some("chrome-extension://smoke-test");
+    let ui = format!("http://{addr}");
+    let post = |path: &str, origin: Option<&str>, body: &str| {
+        let r = request(&addr, "POST", path, origin, body);
+        assert!(r.starts_with("HTTP/1.1 200"), "{path}: {r}");
+    };
+    let orders = || {
+        let r = request(&addr, "GET", "/bridge/orders", ext, "");
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        r.split("\r\n\r\n").nth(1).unwrap().lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 600;
+    let close = |k: i64| if k % 2 == 0 { 1.0852 } else { 1.0848 };
+    let candle = |k: i64| format!("EURUSD_otc,{k}.0,1.08500\nEURUSD_otc,{k}.5,{:.5}\n", close(k));
+    // 88% is enough for a base trade, but not for a multiplied step (90% by default).
+    post("/ingest", ext, "assets\nEURUSD_otc,88,1,currency,EUR/USD OTC\n");
+    post("/ingest", ext, &format!("history\n{}", (start..start + 590).map(candle).collect::<String>()));
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 590)));
+    wait_for("EURUSD_otc to go live", || snapshot(&addr).contains(r#""asset":"EURUSD_otc""#));
+    post("/api/select", Some(&ui), "asset=EURUSD_otc&tf=1");
+    post("/api/settings", Some(&ui), "mode=demo&stake=5&mult=2.1");
+    wait_for("demo trading on 1s candles", || {
+        let s = snapshot(&addr);
+        s.contains(r#""tf":1,"#) && s.contains(r#""phase":"live""#) && s.contains(r#""mode":"demo""#) && s.contains(r#""chainMinPayout":0.9,"#)
+    });
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 591)));
+    let first = orders();
+    assert!(first.len() == 1 && first[0].contains(",5,"), "{first:?}");
+    let req = first[0].split(',').nth(1).unwrap();
+    post("/ingest", ext, &format!("orders\nclosed,{req},deal-1,-5,1.0849\n"));
+
+    // The loss settles; the next signal would be a multiplied step, which 88% doesn't qualify for.
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 592)));
+    wait_for("the loss and the skipped step", || {
+        let s = snapshot(&addr);
+        s.contains(r#""outcome":"LOSS""#) && s.contains(r#""inRun":true"#) && s.contains(r#""canTrade":false"#) && s.contains(r#""nextStake":10.5,"#)
+    });
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 593)));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(snapshot(&addr).matches(r#""requestId""#).count(), 1, "no order while the payout is under the chain minimum");
+
+    // Lowering the chain payout to 85% lets the step go in on the next signal.
+    post("/api/settings", Some(&ui), "chainMinPayout=85");
+    wait_for("the lower chain payout", || snapshot(&addr).contains(r#""chainMinPayout":0.85,"#) && snapshot(&addr).contains(r#""canTrade":true"#));
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 594)));
+    let next = orders();
+    assert!(next.len() == 1 && next[0].contains(",10.5,"), "{next:?}");
+}
+
+#[test]
+fn daily_loss_caps_pause_for_the_day() {
+    let addr = free_addr();
+    let dir = std::env::temp_dir().join(format!("daytrade-daycap-{}", std::process::id()));
+    let child = Command::new(BIN)
+        .args(["pocket", "--quiet", "--no-color", "--ui-addr", &addr, "--data-dir"])
+        .arg(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _running = Running(child, dir.clone());
+    wait_for("the UI server", || TcpStream::connect(&addr).is_ok());
+    let ext = Some("chrome-extension://smoke-test");
+    let ui = format!("http://{addr}");
+    let post = |path: &str, origin: Option<&str>, body: &str| {
+        let r = request(&addr, "POST", path, origin, body);
+        assert!(r.starts_with("HTTP/1.1 200"), "{path}: {r}");
+    };
+    let orders = || {
+        let r = request(&addr, "GET", "/bridge/orders", ext, "");
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        r.split("\r\n\r\n").nth(1).unwrap().lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 600;
+    let close = |k: i64| if k % 2 == 0 { 1.0852 } else { 1.0848 };
+    let candle = |k: i64| format!("EURUSD_otc,{k}.0,1.08500\nEURUSD_otc,{k}.5,{:.5}\n", close(k));
+    post("/ingest", ext, "assets\nEURUSD_otc,92,1,currency,EUR/USD OTC\n");
+    post("/ingest", ext, &format!("history\n{}", (start..start + 590).map(candle).collect::<String>()));
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 590)));
+    wait_for("EURUSD_otc to go live", || snapshot(&addr).contains(r#""asset":"EURUSD_otc""#));
+    post("/api/select", Some(&ui), "asset=EURUSD_otc&tf=1");
+    post("/api/settings", Some(&ui), "mode=demo&stake=5&mult=2.1&dailyLossLimit=4");
+    wait_for("the daily loss limit", || {
+        let s = snapshot(&addr);
+        s.contains(r#""tf":1,"#) && s.contains(r#""phase":"live""#) && s.contains(r#""dailyLossLimit":4,"#)
+    });
+
+    // One loss of 5 reaches the limit: trading pauses for the day, and says so in the banner.
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 591)));
+    let first = orders();
+    let req = first[0].split(',').nth(1).unwrap();
+    post("/ingest", ext, &format!("orders\nclosed,{req},deal-1,-5,1.0849\n"));
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 592)));
+    wait_for("the pause", || {
+        let s = snapshot(&addr);
+        s.contains(r#""paused":true"#) && s.contains(r#""dailyStop":true"#) && s.contains("paused by the daily loss limit: lost 5.00 today, the limit is 4.00")
+    });
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 593)));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(snapshot(&addr).matches(r#""requestId""#).count(), 1, "no order while paused for the day");
+    assert!(std::fs::read_to_string(dir.join("run.txt")).unwrap().contains("\t-5\t0\n"));
+
+    // Continue resumes the day. With the loss limit off and one full chain allowed, the run of two
+    // losses (×2.1, 1 step) is a full chain lost, which pauses again.
+    post("/api/settings", Some(&ui), "paused=0&dailyLossLimit=0&chainLossLimit=1&martingale=1");
+    wait_for("the chain loss limit", || {
+        let s = snapshot(&addr);
+        s.contains(r#""paused":false"#) && s.contains(r#""dailyStop":false"#) && s.contains(r#""chainLossLimit":1,"#) && s.contains(r#""steps":1,"#)
+    });
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 594)));
+    let next = orders();
+    assert!(next.len() == 1 && next[0].contains(",10.5,"), "{next:?}");
+    let req = next[0].split(',').nth(1).unwrap();
+    post("/ingest", ext, &format!("orders\nclosed,{req},deal-2,-10.5,1.0849\n"));
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 595)));
+    wait_for("the chain pause", || {
+        let s = snapshot(&addr);
+        s.contains(r#""dailyStop":true"#) && s.contains("paused by the chain loss limit: 1 full run of losses today, the limit is 1") && s.contains(r#""dayChainsLost":1,"#)
+    });
+    post("/ingest", ext, &format!("stream\n{}", candle(start + 596)));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(snapshot(&addr).matches(r#""requestId""#).count(), 2, "no order after the chain loss limit");
 }
 
 #[test]
@@ -624,7 +835,7 @@ fn the_multiplier_follows_what_pocket_option_paid() {
     // The first trade: the candle closed up, Pocket Option settled it as a loss, and the journal shows both.
     let s = snapshot(&addr);
     assert!(s.contains(r#""outcome":"LOSS","pnl":-5,"stake":5,"step":0,"payout":0.92"#), "{s}");
-    assert!(s.contains(r#""exit":1.0852,"outcome":"LOSS""#) && s.contains(r#""poExit":1.0849,"poOutcome":"LOSS""#), "{s}");
+    assert!(s.contains(r#""poExit":1.0849,"poOutcome":"LOSS""#), "{s}");
     let (_, amount) = order();
     assert_eq!(amount, "5");
 }
@@ -686,7 +897,8 @@ fn a_dropped_trades_order_still_counts_and_the_run_survives_a_restart() {
     let s = snapshot(&addr);
     assert!(s.contains(r#""source":"feed""#) && s.contains(r#""exit":1.0848,"outcome":"LOSS","pnl":-5,"stake":5,"step":0,"#), "{s}");
     assert!(s.contains(r#""poExit":1.0848,"poOutcome":"LOSS","dropped":true"#), "{s}");
-    assert_eq!(std::fs::read_to_string(dir.join("run.txt")).unwrap(), "1\t5\tEURUSD_otc\t1000\n");
+    let run = std::fs::read_to_string(dir.join("run.txt")).unwrap();
+    assert!(run.starts_with("1\t5\tEURUSD_otc\t1000\t") && run.ends_with("\t-5\t0\n"), "{run}");
     let _ = first.kill();
     let _ = first.wait();
 

@@ -36,6 +36,32 @@ pub struct Settlement {
     pub dropped: bool,
 }
 
+/// In auto mode, which pair takes the multiplied step after a loss.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainPair {
+    /// The pair that lost, waiting for its next signal.
+    Stay,
+    /// Whichever pair signals next.
+    Any,
+}
+
+impl ChainPair {
+    pub fn name(self) -> &'static str {
+        match self {
+            ChainPair::Stay => "stay",
+            ChainPair::Any => "any",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "stay" => Some(ChainPair::Stay),
+            "any" => Some(ChainPair::Any),
+            _ => None,
+        }
+    }
+}
+
 /// Stake sizing after losses: multiply the stake by `mult` after each loss, for
 /// at most `steps` losses in a row, then go back to the base stake. A win also
 /// resets it. `steps` 0 keeps the stake fixed.
@@ -53,6 +79,9 @@ pub struct Paper {
     pub base_stake: f64,
     /// When above 0, each run of trades starts at this % of the balance instead of `base_stake`.
     pub stake_pct: f64,
+    /// When above 0, each run starts at this % of the balance divided by the
+    /// full chain's cost, so a whole run of losses costs that share of the balance.
+    pub chain_risk: f64,
     /// Base amount of the current run, so multiplying after a loss scales what the run started with.
     run_base: f64,
     pub payout: f64,
@@ -77,6 +106,7 @@ impl Paper {
             balance,
             base_stake: stake,
             stake_pct: 0.0,
+            chain_risk: 0.0,
             run_base: stake,
             payout,
             martingale,
@@ -93,11 +123,21 @@ impl Paper {
         }
     }
 
-    /// What a run of trades starts at: the fixed amount, or the % of the
-    /// balance (at least 1, the smallest trade Pocket Option takes), to the cent.
+    /// What a full run of losses costs, as a multiple of the base amount:
+    /// the sum of `mult^k` for every step (36.2 at ×2.1, 4 steps).
+    pub fn chain_cost(&self) -> f64 {
+        (0..=self.martingale.steps).map(|k| self.martingale.mult.powi(k as i32)).sum()
+    }
+
+    /// What a run of trades starts at: the fixed amount, the % of the balance,
+    /// or the chain risk spread over the whole run (at least 1, the smallest
+    /// trade Pocket Option takes), to the cent.
     pub fn base_amount(&self) -> f64 {
-        if self.stake_pct > 0.0 {
-            (self.balance * self.stake_pct / 100.0 * 100.0).floor().max(100.0) / 100.0
+        let cents = |x: f64| (x * 100.0).floor().max(100.0) / 100.0;
+        if self.chain_risk > 0.0 {
+            cents(self.balance * self.chain_risk / 100.0 / self.chain_cost())
+        } else if self.stake_pct > 0.0 {
+            cents(self.balance * self.stake_pct / 100.0)
         } else {
             self.base_stake
         }
@@ -209,6 +249,7 @@ impl Paper {
         let open = self.open;
         *self = Self {
             stake_pct: self.stake_pct,
+            chain_risk: self.chain_risk,
             stake_cap: self.stake_cap,
             ..Self::new(balance, self.base_stake, self.payout, self.martingale)
         };
@@ -483,6 +524,23 @@ mod tests {
         assert!(s.dropped && s.po_outcome == Some(Outcome::Win));
         assert_eq!((p.step, p.wins, p.staked, p.max_stake), (0, 1, 30.0, 20.0));
         assert!((p.balance - 1008.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn chain_risk_sizes_the_whole_run() {
+        let mut p = Paper::new(1000.0, 10.0, 0.92, Martingale { steps: 4, mult: 2.1 });
+        assert!((p.chain_cost() - 36.2191).abs() < 1e-9);
+        p.chain_risk = 10.0;
+        // 100 over the run: 100 / 36.2191 = 2.761, to the cent.
+        assert_eq!(p.base_amount(), 2.76);
+        p.chain_risk = 0.01;
+        assert_eq!(p.base_amount(), 1.0);
+        // Chain risk wins over a % stake; a fixed stake has no chain cost to spread.
+        p.stake_pct = 5.0;
+        p.chain_risk = 10.0;
+        assert_eq!(p.base_amount(), 2.76);
+        p.set_martingale(Martingale { steps: 0, mult: 2.1 });
+        assert_eq!((p.chain_cost(), p.base_amount()), (1.0, 100.0));
     }
 
     #[test]

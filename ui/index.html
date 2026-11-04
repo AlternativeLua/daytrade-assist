@@ -271,6 +271,7 @@
         <select id="setStakeUnit">
           <option value="fixed">Fixed amount</option>
           <option value="pct">% of balance</option>
+          <option value="chain">% of balance per chain</option>
         </select>
         <span id="stakeLbl" title="A % of the balance above: the paper balance, or your Pocket Option balance when synced">Amount per trade</span>
         <input id="setStake" type="number" min="1" step="1" inputmode="decimal">
@@ -289,6 +290,24 @@
           <option value="2.2">×2.2</option>
           <option value="2.5">×2.5</option>
         </select>
+        <span title="A multiplied step only goes on a pair paying at least this. Below about 86%, a win at the last step no longer repays the chain.">Multiplied steps need</span>
+        <select id="setChainMin">
+          <option value="85">85% payout or more</option>
+          <option value="88">88% payout or more</option>
+          <option value="90">90% payout or more</option>
+          <option value="92">92% payout or more</option>
+          <option value="95">95% payout or more</option>
+        </select>
+        <span title="In auto mode: after a loss, which pair takes the multiplied step">After a loss, trade</span>
+        <select id="setChainPair">
+          <option value="any">Any pair that signals</option>
+          <option value="stay">The pair that lost</option>
+        </select>
+        <div class="grp">Daily caps</div>
+        <span title="Paper losses in a day (this computer's clock) after which trading pauses until midnight; 0 = off">Daily loss limit</span>
+        <input id="setDailyLimit" type="number" min="0" step="1" inputmode="decimal">
+        <span title="Full runs of losses in a day after which trading pauses until midnight; 0 = off">Full chains lost per day</span>
+        <input id="setChainLimit" type="number" min="0" step="1" inputmode="numeric">
         <div class="grp">Strategy</div>
         <span>Trade frequency</span>
         <select id="setFreq">
@@ -322,6 +341,7 @@
       </div>
       <div class="note"><a href="#" id="logsLink" style="color:var(--muted)">Open decision logs folder</a></div>
       <div class="note" id="awakeNote"></div>
+      <div class="note" id="dayNote"></div>
       <div class="warnbox" id="martWarn"></div>
       <div class="note num" id="backtest"></div>
       <div class="note num" id="lat"></div>
@@ -855,22 +875,31 @@ function renderAccount() {
     const autoWhere = s2.mode === 'off' ? '' : isDemo(S.asset) ? ' · demo pairs, paper only' : s2.mode === 'real' ? ' · placing REAL-money orders' : ' · placing on Pocket Option demo';
     const autoOpen = S.open && S.open.asset ? ` · open: ${S.open.side} ${pairName(S.open.asset)}`
       : s2.heldOn ? ` · after a loss, the next trade stays on ${pairName(s2.heldOn)}` : '';
+    const need = s2.inRun ? Math.max(s2.minPayout, s2.chainMinPayout) : s2.minPayout;
     gate.className = 'gate ' + (!s2.paused && s2.canAfford && (s2.auto ? s2.autoPairs > 0 : s2.canTrade) ? 'ok' : 'no');
-    gate.textContent = s2.paused ? 'Paused · no new trades (signals and learning continue)'
+    gate.textContent = s2.paused ? (s2.dailyStop ? 'Paused for the day by a loss cap · press Continue to carry on today' : 'Paused · no new trades (signals and learning continue)')
       : !s2.canAfford ? `Not trading: the balance (${balance.toFixed(2)}) can't cover the ${s2.nextStake.toFixed(2)} stake. Lower the amount per trade${s2.sync ? '' : ', or set a higher paper balance'}.`
-      : s2.auto ? (s2.autoPairs ? `Auto · watching ${s2.autoPairs} pair${s2.autoPairs > 1 ? 's' : ''} at ${pct0(s2.minPayout)}+ payout${provenPairs()}${stake}${autoWhere}${autoOpen}`
-                                : `Auto · no ${isDemo(S.asset) ? 'demo' : 'Pocket Option'} pair is streaming at ${pct0(s2.minPayout)}+ payout${autoOpen}`)
+      : s2.auto ? (s2.autoPairs ? `Auto · watching ${s2.autoPairs} pair${s2.autoPairs > 1 ? 's' : ''} at ${pct0(need)}+ payout${provenPairs()}${stake}${autoWhere}${autoOpen}`
+                                : `Auto · no ${isDemo(S.asset) ? 'demo' : 'Pocket Option'} pair is streaming at ${pct0(need)}+ payout${s2.inRun ? ' (a multiplied step needs ' + pct0(s2.chainMinPayout) + ')' : ''}${autoOpen}`)
       : s2.canTrade ? `Payout ${pct0(s2.payout)} · ${standingAside()}${stake}${where}` : `Not trading: ${gateReason()}`;
     renderMode();
     // Don't overwrite a number while it's being typed; drop-downs always show the live value.
     const keep = (id, v) => { if ($(id).tagName === 'SELECT' || document.activeElement !== $(id)) $(id).value = v; };
     keep('setMart', String(s2.steps)); keep('setFreq', s2.frequency || 'custom'); keep('setMult', String(s2.mult));
     $('freqNote').textContent = FREQ_NOTES[s2.frequency] || `Rules z ${s2.z}, track record z ${s2.trackZ} after ${s2.trackMin} picks.`;
-    const pctMode = s2.stakePct > 0;
-    keep('setStakeUnit', pctMode ? 'pct' : 'fixed');
-    keep('setStake', String(pctMode ? s2.stakePct : s2.stake)); keep('setMode', s2.mode);
-    $('setStake').min = pctMode ? '0.1' : '1'; $('setStake').max = pctMode ? '100' : ''; $('setStake').step = pctMode ? '0.1' : '1';
-    $('stakeLbl').textContent = pctMode ? `% of balance (${s2.baseAmount.toFixed(2)} now)` : 'Amount per trade';
+    const chainMode = s2.chainRisk > 0, pctMode = !chainMode && s2.stakePct > 0;
+    keep('setStakeUnit', chainMode ? 'chain' : pctMode ? 'pct' : 'fixed');
+    keep('setStake', String(chainMode ? s2.chainRisk : pctMode ? s2.stakePct : s2.stake)); keep('setMode', s2.mode);
+    $('setStake').min = pctMode || chainMode ? '0.1' : '1'; $('setStake').max = pctMode || chainMode ? '100' : ''; $('setStake').step = pctMode || chainMode ? '0.1' : '1';
+    $('stakeLbl').textContent = chainMode ? `% of balance per chain (base ${s2.baseAmount.toFixed(2)}, full chain ${(s2.baseAmount * s2.chainMult).toFixed(2)})`
+      : pctMode ? `% of balance (${s2.baseAmount.toFixed(2)} now)` : 'Amount per trade';
+    keep('setChainMin', String(Math.round(s2.chainMinPayout * 100))); keep('setChainPair', s2.chainPair);
+    keep('setDailyLimit', String(s2.dailyLossLimit)); keep('setChainLimit', String(s2.chainLossLimit));
+    $('dayNote').textContent = (s2.dailyLossLimit > 0 || s2.chainLossLimit > 0)
+      ? `Today: ${fmtMoney(s2.dayPnl)} on paper, ${s2.dayChainsLost} full chain${s2.dayChainsLost === 1 ? '' : 's'} lost. ` +
+        (s2.dailyLossLimit > 0 ? `Pauses at −${s2.dailyLossLimit.toFixed(2)}. ` : '') + (s2.chainLossLimit > 0 ? `Pauses after ${s2.chainLossLimit} full chain${s2.chainLossLimit === 1 ? '' : 's'}. ` : '') +
+        'Resumes at midnight, or when you press Continue.'
+      : '';
     keep('setAuto', s2.auto ? '1' : '0'); keep('setAwake', s2.awake);
     const nList = (s2.autoList || []).length;
     $('autoPairsBtn').textContent = nList ? `${nList} pair${nList > 1 ? 's' : ''} chosen…` : 'All pairs · choose…';
@@ -917,6 +946,8 @@ function gateReason() {
   if (!s2) return '';
   if (s2.payout == null) return 'no payout reported for this pair yet';
   if (!s2.open) return 'Pocket Option shows this pair as closed';
+  if (s2.inRun && s2.payout + 1e-9 < s2.chainMinPayout && s2.payout + 1e-9 >= s2.minPayout)
+    return `payout ${pct0(s2.payout)} is under the ${pct0(s2.chainMinPayout)} a multiplied step needs (the run stays open)`;
   return `payout ${pct0(s2.payout)} is under ${pct0(s2.minPayout)}`;
 }
 
@@ -977,15 +1008,21 @@ $('autoPickSave').addEventListener('click', () => {
 $('setBalance').addEventListener('change', e => { const v = Number(e.target.value); if (v >= 1) setting('balance', v); });
 $('setAwake').addEventListener('change', e => setting('awake', e.target.value));
 $('setStake').addEventListener('change', e => {
-  const v = Number(e.target.value), pctMode = $('setStakeUnit').value === 'pct';
-  if (pctMode && v > 0 && v <= 100) setting('stakePct', v);
-  else if (!pctMode && v >= 1) setting('stake', v);
+  const v = Number(e.target.value), unit = $('setStakeUnit').value;
+  if (unit === 'chain' && v > 0 && v <= 100) setting('chainRisk', v);
+  else if (unit === 'pct' && v > 0 && v <= 100) setting('stakePct', v);
+  else if (unit === 'fixed' && v >= 1) setting('stake', v);
 });
 $('setStakeUnit').addEventListener('change', e => {
   const st = S.status;
-  if (e.target.value === 'pct') setting('stakePct', st && st.stakePct > 0 ? st.stakePct : 1);
-  else setting('stakePct', 0);
+  if (e.target.value === 'chain') setting('chainRisk', st && st.chainRisk > 0 ? st.chainRisk : 10);
+  else if (e.target.value === 'pct') setting('stakePct', st && st.stakePct > 0 ? st.stakePct : 1);
+  else fetch('/api/settings', { method: 'POST', body: new URLSearchParams({ stakePct: 0, chainRisk: 0 }) }).catch(() => {});
 });
+$('setChainMin').addEventListener('change', e => setting('chainMinPayout', Number(e.target.value) / 100));
+$('setChainPair').addEventListener('change', e => setting('chainPair', e.target.value));
+$('setDailyLimit').addEventListener('change', e => { const v = Number(e.target.value); if (v >= 0) setting('dailyLossLimit', v); });
+$('setChainLimit').addEventListener('change', e => { const v = Number(e.target.value); if (v >= 0 && Number.isInteger(v)) setting('chainLossLimit', v); });
 const REAL_CONFIRMATION = 'I accept the risk of losing real money';
 $('setMode').addEventListener('change', e => {
   const v = e.target.value;

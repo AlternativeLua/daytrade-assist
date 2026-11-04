@@ -25,3 +25,20 @@ What to look for in the next weekly report:
 - Candle rows for the pairs auto mode traded, so held runs and skipped signals can be measured.
 
 Baseline from `calibration_check.py --days 30` on the logs to 30 Oct (2,484 candle pairs, 1 m): claimed 0.52–0.56 hits 49.8–51.3 %, 0.58–0.62 hits 45.7–46.5 %, lower bound 0.56–0.60 hits 47.5–47.7 %, "unproven" 41.6 %, actually traded 43.1 % (n 51). Every base signal 48.3–52.5 %.
+
+## Phase 2: risk features that work with the multiplier (4 Nov)
+
+What changed (all settings, no trading default changed except where stated):
+
+- **Chain-sized base stake**, `--chain-risk <pct>` / *Stake → % of balance per chain*. Base = balance × pct / 100 ÷ chain cost (Σ mult^k over the steps, 36.2191 at ×2.1 with 4 steps), at least 1, to the cent. Status rows carry `chainRisk` and `chainMult`; the account card shows the base and the full-chain cost. Default off (the fixed stake stays the default). Journal rows don't change; `stake` is what was staked.
+- **Minimum payout for multiplied steps**, `--chain-min-payout` / *Multiplied steps need*. Default **0.90**. This is a change to live trading at the default: after a loss, a signal on a pair paying under 90% is skipped while the run stays open (`inRun` true and `canTrade` false in the status rows, and the candle row says `traded: false`). Base trades still need only `--min-payout` (85%). Expect fewer multiplied trades on pairs paying 85–89%, and runs that wait longer for a pair at 90%+.
+- **Any pair may take the multiplied step**, `--chain-pair stay|any` / *After a loss, trade*. Default **any**: `heldOn` in the status rows is now null unless `stay` is chosen. Expect multiplied steps on a different pair from the loss, which October's data favoured (57.1% on 22 trades vs 46.5% on 306, far from proof).
+- **Daily loss caps**, `--daily-loss-limit <amount>` and `--chain-loss-limit <n>` / *Daily caps*, both default 0 (off). When reached, the app pauses itself (`paused` true, `dailyStop` true, `stopReason` names the cap and the day's figure), resumes at local midnight or on Continue. The day's P&L and chains lost are in `run.txt` (two new columns) and in the status rows (`dayPnl`, `dayChainsLost`). Real-money trading switches off with the pause, as Pause does.
+- The local day comes from `localtime_r` on macOS/Linux and `GetLocalTime` on Windows (`src/clock.rs`), no crate.
+
+What to look for in the next weekly report:
+
+- Trades at step ≥ 1 with `payout` under 0.90: there should be none from this build on.
+- How long runs wait between a loss and the next multiplied step (candle rows with `inRun: true, traded: false`), against the week before.
+- Whether multiplied steps on a different pair from the loss win more than on the same pair, now that there are many of them.
+- Any `dailyStop` pause, and whether the user set a limit at all.

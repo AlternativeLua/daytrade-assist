@@ -66,7 +66,7 @@ What has been learned is saved to `training.txt` every minute, after chart histo
 
 - **Auto pairs → choose…** limits it to the pairs you tick. With none ticked it trades any pair.
 - One trade at a time, taken from the first pair whose candle closes with a signal. So the multiplier after a loss, Pause and the real-money loss limit work as before.
-- After a loss, the multiplied trade stays on the pair that lost, and waits for its next signal. If that pair stops streaming, falls below the minimum payout or is taken off the list, the run carries on with whichever pair signals next.
+- After a loss, the multiplied step goes to whichever pair signals next (**After a loss, trade → Any pair that signals**, `--chain-pair any`, the default). *The pair that lost* (`--chain-pair stay`) waits for that pair's next signal instead; if it stops streaming, falls below the payout a multiplied step needs or is taken off the list, the run carries on with whichever pair signals next. October's trades gave no reason to wait: multiplied steps on the pair that lost won 46.5% (306 trades), and waiting stretched some chains over hours.
 - Each pair is held to its own payout: it must pay at least the minimum payout, and its rule must beat that payout's break-even.
 - Orders go to Pocket Option as usual, through the tab streaming that pair.
 - Switching the chart doesn't reset the auto account or close its trade.
@@ -127,9 +127,32 @@ python3 scripts/calibration_check.py --days 30   # claimed confidence vs realise
 
 **Stake as a % of the balance** (`--stake-pct`, *Stake → % of balance* in the app). Each run of trades starts at that % of the paper balance, at least 1. A multiplied stake after a loss scales the run's first stake, not the lower balance. With *Sync with Pocket Option* it's a % of your Pocket Option balance; otherwise of the paper balance.
 
+**Stake as a % of the balance per chain** (`--chain-risk`, *Stake → % of balance per chain* in the app). The base amount is that share of the balance divided by what a full run of losses costs (the sum of the multiplier's powers over every step: 36.2× the base at ×2.1 with 4 losses), so a whole chain costs about that share of the balance, whatever the multiplier settings:
+
+| balance | chain risk | base amount | full chain (5 losses) |
+|---|---|---|---|
+| 10,000 | 10% | 27.61 | 1,000 |
+| 10,000 | 2% | 5.52 | 200 |
+| 1,000 | 10% | 2.76 | 100 |
+
+At least 1, to the cent. The account card shows the base and the full-chain cost. Picking *% of balance* or a fixed amount turns it off. Default: off.
+
 **Amount and multiplier after a loss** (`--stake`, `--martingale` default 4, `--martingale-mult` default 2.1). After a loss the next amount is multiplied by 2.1, up to 4 losses in a row (10 → 21 → 44.10 → 92.61 → 194.48). A win, a fifth loss in a row, or a multiplied amount the paper balance can't cover goes back to the base amount. You can change all three in the app's account card, or set *After a loss* to keep the same amount.
 
 At an 85% payout, 2.1× recovers the earlier losses if the win comes within 3 losses. Five losses in a row cost 36.2× the base amount.
+
+**Minimum payout for multiplied steps** (`--chain-min-payout`, default 90%, *Multiplied steps need* in the app). At ×2.1 a win only repays the chain's earlier losses if the payout is high enough for its step:
+
+| win at step | payout needed to repay the chain |
+|---|---|
+| 1 | 47.6% |
+| 2 | 70.3% |
+| 3 | 81.1% |
+| 4 | 86.2% |
+
+Below 86.2% a win at the last step no longer repays the chain, so the chain's one job fails. A multiplied step is therefore only placed on a pair paying at least this setting. While a run is open, a signal on a pair paying less is skipped (the account card says so), and in auto mode another pair paying enough may take the step. Base trades still only need the minimum payout above.
+
+**Daily loss caps** (`--daily-loss-limit` and `--chain-loss-limit`, both default 0 = off, *Daily caps* in the app). When the day's paper P&L reaches the loss limit, or that many full runs of losses have been lost in the day, trading pauses the way **Pause** does, with the reason in the banner. The day is this computer's calendar day. Trading resumes at local midnight, or when you press **Continue**. The day's figures are kept in `run.txt`, so a restart on the same day keeps counting.
 
 A run of losses survives a restart. The step, the run's base amount and the pair it is held on are saved to `run.txt` in the data folder whenever they change, and the next start carries on from there: the account card says *Resumed run at step N* until the run moves on. **Reset P&L** ends the run, and `--fresh-run` starts at the base amount without one.
 
