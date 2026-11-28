@@ -17,7 +17,7 @@ use crate::feed::{AssetCache, Input, OrderResult, Registry, SettingsChange, Tick
 use crate::latency::Histogram;
 use crate::paper::{ChainPair, Outcome, Settlement, Trade};
 use crate::power::Awake;
-use crate::strategy::{BUCKETS, Buckets, EXPERTS, Frequency, Pick, Record, RuleScore, Side, Signal, Track, claimed_bucket_edge, expert_name, track_bucket_edge};
+use crate::strategy::{BUCKETS, Buckets, EXPERTS, Frequency, Hold, Pick, Record, RuleScore, Side, Signal, Track, claimed_bucket_edge, expert_name, track_bucket_edge};
 
 const INDEX: &str = include_str!("../ui/index.html");
 const MAX_CANDLES: usize = 3000;
@@ -80,6 +80,26 @@ pub struct TrainingRow {
     pub track_need: f64,
     /// Candles that closed where they opened (refunded, not scored): common on real-market pairs.
     pub ties: u32,
+}
+
+/// One streaming pair the scanner covers, with what the engine says about its next candle.
+#[derive(Clone, Debug)]
+pub struct ScanRow {
+    pub asset: String,
+    pub payout: f64,
+    /// The side it would trade the next candle on; `None` while it holds.
+    pub side: Option<Side>,
+    /// The rule voting on the next candle, traded or not.
+    pub pick: Option<Pick>,
+    pub hold: Option<Hold>,
+    /// The engine's own picks on this pair and timeframe.
+    pub track: Track,
+    pub proven: bool,
+    /// `session::scan_score` of the pick.
+    pub score: Option<f64>,
+    /// Start of the candle the pick is for, on the feed's clock; `None` until this pair's next candle closes.
+    pub for_ms: Option<i64>,
+    pub candles: u64,
 }
 
 pub enum Event {
@@ -146,6 +166,12 @@ pub enum Event {
         calibration: String,
     },
     Status(Status),
+    /// The streaming pairs paying `min_payout` or more, ranked for the next candle on `period_ms`.
+    Scan {
+        period_ms: i64,
+        min_payout: f64,
+        rows: Vec<ScanRow>,
+    },
     /// The paper account started over at this balance.
     AccountReset { balance: f64 },
     OrderSent(OrderSent),
@@ -222,6 +248,9 @@ pub struct Status {
     pub daily_stop: bool,
     /// In auto mode, which of the pairs signalling in the same candle gets the trade.
     pub auto_pick: crate::session::AutoPick,
+    /// Payout a pair must pay to be scanned, and whether auto mode trades the scanned pairs.
+    pub scan_payout: f64,
+    pub auto_scan: bool,
     /// Bounce entry: 0 off, -1 the entry window, else ms.
     pub bounce_wait_ms: i64,
     pub bounce_miss: crate::session::BounceMiss,
@@ -636,6 +665,8 @@ fn handle(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                 auto_list: form.get("autoList").map(|v| {
                     v.split(',').map(str::trim).filter(|a| !a.is_empty()).take(500).map(str::to_owned).collect()
                 }),
+                scan_payout: num("scanPayout").map(|p| if p > 1.0 { p / 100.0 } else { p }).filter(|p| (0.0..=1.0).contains(p)),
+                auto_scan: form.get("autoScan").map(|v| v == "1"),
             };
             let _ = shared.input.send(Input::Settings(change));
             respond(&mut stream, "200 OK", "text/plain", "ok")
@@ -776,6 +807,7 @@ struct Hub {
     status: String,
     auto: bool,
     training: String,
+    scan: String,
     market: String,
     po_orders: VecDeque<PoOrder>,
     po_saved: VecDeque<String>,
@@ -854,6 +886,7 @@ impl Hub {
             auto: false,
             training: "null".into(),
             market: "[]".into(),
+            scan: "null".into(),
             po_orders: VecDeque::new(),
             po_saved,
             po_file,
@@ -1177,11 +1210,47 @@ impl Hub {
                 self.training = s;
                 Some(format!(r#"{{"type":"training","training":{}}}"#, self.training))
             }
+            Event::Scan { period_ms, min_payout, rows } => {
+                let mut s = format!(r#"{{"tf":{},"minPayout":{},"rows":["#, period_ms / 1000, num(min_payout));
+                join(
+                    &mut s,
+                    rows.iter().map(|r| {
+                        let pick = r.pick.map_or("null".into(), |b| {
+                            format!(
+                                r#"{{"rule":"{}","side":"{}","rate":{},"lower":{},"n":{}}}"#,
+                                rule_name(b.expert),
+                                side_name(b.side),
+                                num(b.rate),
+                                num(b.lower),
+                                num(b.n)
+                            )
+                        });
+                        format!(
+                            r#"{{"asset":"{}","payout":{},"side":{},"pick":{pick},"hold":{},"track":{},"proven":{},"score":{},"forTime":{},"candles":{}}}"#,
+                            escape(&r.asset),
+                            num(r.payout),
+                            r.side.map_or("null".into(), |s| format!("\"{}\"", side_name(s))),
+                            r.hold.map_or("null".into(), |h| format!("\"{}\"", h.name())),
+                            track_json(&r.track),
+                            r.proven,
+                            r.score.map_or("null".into(), num),
+                            r.for_ms.map_or("null".into(), |t| t.to_string()),
+                            r.candles
+                        )
+                    }),
+                );
+                s.push_str("]}");
+                if s == self.scan {
+                    return None;
+                }
+                self.scan = s;
+                Some(format!(r#"{{"type":"scan","scan":{}}}"#, self.scan))
+            }
             Event::Status(st) => {
                 let previous = std::mem::take(&mut self.status);
                 self.auto = st.auto;
                 self.status = format!(
-                    r#"{{"mode":"{}","paused":{},"lossLimit":{},"realPnl":{},"stopReason":{},"stake":{},"stakePct":{},"baseAmount":{},"chainRisk":{},"chainMult":{},"chainMinPayout":{},"chainPair":"{}","inRun":{},"dailyLossLimit":{},"chainLossLimit":{},"dayPnl":{},"dayChainsLost":{},"dailyStop":{},"autoPick":"{}","bounceWaitMs":{},"bounceMiss":"{}","payout":{},"open":{},"canTrade":{},"minPayout":{},"nextStake":{},"canAfford":{},"step":{},"resumedStep":{},"steps":{},"mult":{},"z":{},"trackZ":{},"trackMin":{},"frequency":{},"awake":"{}","awakeOk":{},"auto":{},"autoPairs":{},"heldOn":{},"autoList":[{}],"balance":{},"startBalance":{},"sync":{},"poDemo":{},"poReal":{}}}"#,
+                    r#"{{"mode":"{}","paused":{},"lossLimit":{},"realPnl":{},"stopReason":{},"stake":{},"stakePct":{},"baseAmount":{},"chainRisk":{},"chainMult":{},"chainMinPayout":{},"chainPair":"{}","inRun":{},"dailyLossLimit":{},"chainLossLimit":{},"dayPnl":{},"dayChainsLost":{},"dailyStop":{},"autoPick":"{}","scanPayout":{},"autoScan":{},"bounceWaitMs":{},"bounceMiss":"{}","payout":{},"open":{},"canTrade":{},"minPayout":{},"nextStake":{},"canAfford":{},"step":{},"resumedStep":{},"steps":{},"mult":{},"z":{},"trackZ":{},"trackMin":{},"frequency":{},"awake":"{}","awakeOk":{},"auto":{},"autoPairs":{},"heldOn":{},"autoList":[{}],"balance":{},"startBalance":{},"sync":{},"poDemo":{},"poReal":{}}}"#,
                     st.mode.name(),
                     st.paused,
                     num(st.loss_limit),
@@ -1201,6 +1270,8 @@ impl Hub {
                     st.day_chains_lost,
                     st.daily_stop,
                     st.auto_pick.name(),
+                    num(st.scan_payout),
+                    st.auto_scan,
                     st.bounce_wait_ms,
                     st.bounce_miss.name(),
                     st.payout.map_or("null".into(), num),
@@ -1507,7 +1578,7 @@ impl Hub {
         let opt = |v: &Option<String>| v.as_deref().map_or("null".into(), |p| format!("\"{}\"", escape(p)));
         let _ = write!(
             s,
-            r#"{{"type":"snapshot","config":{{"stake":{},"payout":{},"balance":{},"z":{},"minSamples":{},"trackMin":{},"journal":{},"extensionDir":{},"firefoxDir":{},"firefoxXpi":{},"session":{}}},"phase":"{}","asset":"{}","tf":{},"assets":{},"bridge":{},"backtest":{},"status":{},"market":{},"orders":{},"diag":{},"candles":["#,
+            r#"{{"type":"snapshot","config":{{"stake":{},"payout":{},"balance":{},"z":{},"minSamples":{},"trackMin":{},"journal":{},"extensionDir":{},"firefoxDir":{},"firefoxXpi":{},"session":{}}},"phase":"{}","asset":"{}","tf":{},"assets":{},"bridge":{},"backtest":{},"status":{},"market":{},"scan":{},"orders":{},"diag":{},"candles":["#,
             num(c.stake),
             num(c.payout),
             num(c.balance),
@@ -1527,6 +1598,7 @@ impl Hub {
             self.backtest,
             self.status,
             self.market,
+            self.scan,
             self.orders_json(),
             self.diag_json(),
         );

@@ -73,6 +73,17 @@ What has been learned is saved to `training.txt` every minute, after chart histo
 - Switching the chart doesn't reset the auto account or close its trade.
 - If the open trade's pair stops sending prices, the paper trade is dropped after two candles and ten seconds. The order behind it is still running on Pocket Option: when its result arrives, it sets the multiplier and its profit or loss is booked into the account, journaled with `dropped: true`. Until then a real-money order counts as lost toward the loss limit.
 
+## Scanner
+
+The **Scanner** tab ranks the pairs that pay 90% or more (**Scan pairs paying at least**, `--scan-payout`) for the next candle on the selected timeframe, so you don't have to pick pairs by hand. The line at the top names the best one: the pair, CALL or PUT, and the candle it is for.
+
+- **Next candle:** the rule voting on that candle and how often its recent votes were right. It is coloured when the pair has a signal the bot would trade, and grey while it stands aside (the Status column says why).
+- **Win rate:** how often the bot's own picks on that pair and timeframe were right, traded or not.
+- **Worth:** the expected profit per 1 staked at the pair's payout, if the next candle is won as often as the lower of those two win rates' lower bounds. Pairs are ranked by it, signals first. Lower bounds are used so that a short lucky record doesn't outrank a long steady one.
+- **Pairs traded → Auto: best of the scanned pairs** (or `--auto-scan`) trades the top signal of each candle: auto mode on every open pair paying the scan payout instead of a ticked list, with **Auto picks → Best chance first** (`--auto-pick best`).
+
+The percentages say how often past picks were right. They are not a forecast: on a feed with no pattern every pair sits near 50%, and the one that ranks first got there by luck. Pocket Option only streams prices for the pairs you have open, so a pair has to be open there to be ranked; the ones that pay enough but aren't open are listed at the bottom.
+
 ## Running overnight
 
 **Sleep → Stay awake, screen stays on** (or `--keep-awake`) stops the computer sleeping while the app is open. On macOS it holds the same power assertions as `caffeinate` (`pmset -g assertions` lists them), which also stops App Nap from slowing the app down. *Stay awake, screen can turn off* saves power, but the browser streaming Pocket Option may then be throttled, so the screen-on option is the safer choice overnight. An **AWAKE** pill shows while it's on.

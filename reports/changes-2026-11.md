@@ -140,3 +140,11 @@ Harness (`replay --all --tf 1m,5m --predictor logistic`), the saved OTC ticks (1
 Best of 8 configurations (break-even bars): the 51st percentile of what luck gives. Best of 7 (calibrated): the 91st percentile, still below the 95th that would mean anything, and every holdout is negative. On the 5 h of real-pair ticks: 1m Active 60 trades, 45.8% won, −11.9%; calibrated, 14–107 trades, 31–48% won. **Decision: the rules stay the default.** The predictor meets the "implement behind the flag, test on `--revert 0.3`, and stop" branch of the plan, since the real-pair week's data doesn't exist yet. Re-run the two harness commands above on that week's ticks before considering it further.
 
 Also in this commit: the Phase 2 chain-payout correction (see the Phase 2 entry).
+
+## Scanner and best-chance picking (27 Nov)
+
+What changed: a **Scanner** tab ranks the streaming pairs paying `--scan-payout` (default 90%) or more for the next candle on the selected timeframe. `--auto-pick best` trades, of the pairs signalling in the same candle, the one with the highest score instead of the highest payout. The score is `p × (1 + payout) − 1`, with `p` the lower of the voting rule's lower bound and the track record's lower bound (the rule's alone while the pair has no picks). `--auto-scan` (UI: *Pairs traded → Auto: best of the scanned pairs*) turns on auto mode over every open pair paying the scan payout, ignoring the ticked list, with `--auto-pick best`. Defaults are unchanged: nothing trades differently until one of these is chosen.
+
+What it does not change: which signals qualify. Every bar (calibration, split proof, track record, minimum payout, chain payout) is as before; this only chooses among pairs that already signal, and limits which pairs auto mode looks at.
+
+What to look for in the next weekly report: `autoPick` and `autoScan` in the status rows of the decision log; when `best` is on, whether the pair traded in a slot was the one with the higher lower bounds among the candle rows of that slot, and whether trades picked that way won more often than the other signals of the same slot did (they should not on a random walk).

@@ -84,8 +84,11 @@ OPTIONS:
     --journal <FILE>    Trade journal for the UI's History tab [default: in the data folder]
     --data-dir <DIR>    Where the app keeps tick logs, the journal and the bridge extension
     --auto              Trade any streaming pair with a qualified signal, one trade at a time
-    --auto-pick <payout|first>  Of the pairs that signal in the same candle, trade the highest
-                        paying one, or the first to close           [default: payout]
+    --auto-pick <payout|best|first>  Of the pairs that signal in the same candle, trade the
+                        highest paying one, the one with the best chance (its win rates' lower
+                        bounds priced at its payout), or the first to close [default: payout]
+    --scan-payout <F>   The scanner ranks the streaming pairs paying at least this [default: 0.90]
+    --auto-scan         Auto mode on the scanner's pairs instead of a list, best chance first
     --bounce-entry [MS] After a signal, enter on the first tick against the trade's direction,
                         waiting up to MS (default: the entry window); off unless given
     --bounce-miss <skip|place>  With no such tick in time: skip the trade, or place it at the
@@ -184,6 +187,9 @@ pub struct Config {
     pub calibration_runs: u32,
     pub calibration_candles: u32,
     pub auto_pick: session::AutoPick,
+    /// Payout a pair must pay to be scanned, and whether auto mode trades the scanned pairs.
+    pub scan_payout: f64,
+    pub auto_scan: bool,
     /// Bounce entry: 0 off, -1 the entry window, else the longest wait in ms.
     pub bounce_wait_ms: i64,
     pub bounce_miss: session::BounceMiss,
@@ -271,6 +277,8 @@ fn parse_args() -> Result<Config, String> {
         calibration_runs: 200,
         calibration_candles: 3000,
         auto_pick: session::AutoPick::Payout,
+        scan_payout: 0.90,
+        auto_scan: false,
         bounce_wait_ms: 0,
         bounce_miss: session::BounceMiss::Skip,
         replay_tfs: Vec::new(),
@@ -355,6 +363,15 @@ fn parse_args() -> Result<Config, String> {
             "--loss-limit" => num!(cfg.loss_limit),
             "--martingale-mult" => num!(cfg.martingale_mult),
             "--chain-risk" => num!(cfg.chain_risk),
+            "--scan-payout" => {
+                num!(cfg.scan_payout);
+                cfg.scan_payout = as_fraction(cfg.scan_payout);
+            }
+            "--auto-scan" => {
+                cfg.auto = true;
+                cfg.auto_scan = true;
+                cfg.auto_pick = session::AutoPick::Best;
+            }
             "--chain-min-payout" => {
                 num!(cfg.chain_min_payout);
                 cfg.chain_min_payout = as_fraction(cfg.chain_min_payout);
@@ -392,7 +409,7 @@ fn parse_args() -> Result<Config, String> {
             "--fresh-run" => cfg.fresh_run = true,
             "--auto-pick" => {
                 let v = value(&flag)?;
-                cfg.auto_pick = session::AutoPick::parse(&v).ok_or(format!("bad value `{v}` for {flag}, use payout or first"))?;
+                cfg.auto_pick = session::AutoPick::parse(&v).ok_or(format!("bad value `{v}` for {flag}, use payout, best or first"))?;
             }
             "--bounce-miss" => {
                 let v = value(&flag)?;

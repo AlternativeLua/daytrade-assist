@@ -986,6 +986,86 @@ fn auto_mode_picks_the_highest_payout_among_pairs_closing_together() {
 }
 
 #[test]
+fn auto_mode_trades_the_best_of_the_scanned_pairs() {
+    let addr = free_addr();
+    let dir = std::env::temp_dir().join(format!("daytrade-scan-{}", std::process::id()));
+    let child = Command::new(BIN)
+        .args(["pocket", "--quiet", "--no-color", "--ui-addr", &addr, "--data-dir"])
+        .arg(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _running = Running(child, dir.clone());
+    wait_for("the UI server", || TcpStream::connect(&addr).is_ok());
+    let ext = Some("chrome-extension://smoke-test");
+    let ui = format!("http://{addr}");
+    let post = |path: &str, origin: Option<&str>, body: &str| {
+        let r = request(&addr, "POST", path, origin, body);
+        assert!(r.starts_with("HTTP/1.1 200"), "{path}: {r}");
+    };
+    let orders = || {
+        let r = request(&addr, "GET", "/bridge/orders", ext, "");
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        r.split("\r\n\r\n").nth(1).unwrap().lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 600;
+    // GBP/USD and AUD/USD alternate colour every candle. EUR/USD repeats a colour one candle in
+    // ten, so the rule that fades the last candle is right less often there.
+    let close = |asset: &str, k: i64| {
+        let i = k - start;
+        let flips = if asset == "EURUSD_otc" { i + (i + 5) / 10 } else { i };
+        if flips % 2 == 0 { 1.0852 } else { 1.0848 }
+    };
+    let candle = |asset: &str, k: i64| format!("{asset},{k}.0,1.08500\n{asset},{k}.5,{:.5}\n", close(asset, k));
+    let history = |asset: &str| format!("history\n{}", (start..start + 590).map(|k| candle(asset, k)).collect::<String>());
+    let pairs = ["EURUSD_otc", "GBPUSD_otc", "AUDUSD_otc"];
+    post("/ingest", ext, "assets\nEURUSD_otc,92,1,currency,EUR/USD OTC\nGBPUSD_otc,90,1,currency,GBP/USD OTC\nAUDUSD_otc,88,1,currency,AUD/USD OTC\n");
+    for pair in pairs {
+        post("/ingest", ext, &history(pair));
+    }
+    post("/ingest", ext, &format!("stream\nEURUSD_otc,{}.0,1.08500\n", start + 589));
+    wait_for("EURUSD_otc to go live", || snapshot(&addr).contains(r#""asset":"EURUSD_otc","tf""#));
+    post("/api/select", Some(&ui), "asset=EURUSD_otc&tf=1");
+    post("/api/settings", Some(&ui), "mode=demo&stake=5&auto=1&autoScan=1&autoPick=best");
+    wait_for("auto mode on the scanned pairs", || {
+        let s = snapshot(&addr);
+        s.contains(r#""tf":1,"#) && s.contains(r#""phase":"live""#) && s.contains(r#""auto":true"#) && s.contains(r#""autoPick":"best","scanPayout":0.9,"autoScan":true"#)
+    });
+
+    // All three close together. EUR/USD pays the most, but GBP/USD's steadier record is worth more.
+    post("/ingest", ext, &format!("stream\n{}", pairs.map(|p| candle(p, start + 590)).concat()));
+    let first = orders();
+    assert!(first.len() == 1 && first[0].contains(",GBPUSD_otc,"), "{first:?}");
+
+    // The scan ranks the two pairs paying 90% or more, GBP/USD first, and leaves out the 88% pair.
+    wait_for("the scan", || {
+        let s = snapshot(&addr);
+        let scan = s.split(r#""scan":"#).nth(1).and_then(|x| x.split(r#","orders":"#).next()).unwrap_or_default().to_owned();
+        scan.starts_with(r#"{"tf":1,"minPayout":0.9,"rows":[{"asset":"GBPUSD_otc","payout":0.9,"side":""#)
+            && scan.contains(r#"{"asset":"EURUSD_otc","payout":0.92,"side":""#)
+            && !scan.contains("AUDUSD_otc")
+    });
+    let req = first[0].split(',').nth(1).unwrap();
+    post("/ingest", ext, &format!("orders\nclosed,{req},deal-1,4.5,1.0852\n"));
+
+    // AUD/USD signals first, but at 88% it isn't one of the scanned pairs: the trade goes to GBP/USD.
+    post("/api/settings", Some(&ui), "paused=1&autoPick=first");
+    wait_for("the setting", || snapshot(&addr).contains(r#""autoPick":"first""#));
+    post("/ingest", ext, &format!("stream\nGBPUSD_otc,{}.0,1.08500\n", start + 591));
+    wait_for("the first trade to settle", || snapshot(&addr).contains(r#""outcome":"WIN""#));
+    post("/api/settings", Some(&ui), "paused=0");
+    wait_for("unpaused", || snapshot(&addr).contains(r#""paused":false"#));
+    post(
+        "/ingest",
+        ext,
+        &format!("stream\nGBPUSD_otc,{}.5,{:.5}\n{}{}", start + 591, close("GBPUSD_otc", start + 591), candle("AUDUSD_otc", start + 592), candle("GBPUSD_otc", start + 592)),
+    );
+    let next = orders();
+    assert!(next.len() == 1 && next[0].contains(",GBPUSD_otc,"), "{next:?}");
+}
+
+#[test]
 fn bounce_entry_enters_on_a_tick_against_the_trade() {
     let addr = free_addr();
     let dir = std::env::temp_dir().join(format!("daytrade-bounce-{}", std::process::id()));

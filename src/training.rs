@@ -45,6 +45,8 @@ pub struct Learner {
     /// Saved training to merge in once the ticks reach the candle it was saved at.
     pending: Option<Saved>,
     last_slot: Option<i64>,
+    /// What the engine said when its last candle closed, for the scanner.
+    last_sig: Option<Signal>,
 }
 
 impl Learner {
@@ -54,6 +56,7 @@ impl Learner {
             engine: Engine::new(params, breakeven),
             pending: saved,
             last_slot: None,
+            last_sig: None,
         }
     }
 
@@ -71,7 +74,13 @@ impl Learner {
             self.merge();
         }
         self.last_slot = Some(closed.slot);
+        self.last_sig = Some(sig);
         Some((closed, sig))
+    }
+
+    /// The last candle that closed and what the engine said about the one after it.
+    pub fn last(&self) -> Option<(i64, Signal)> {
+        self.last_slot.zip(self.last_sig)
     }
 
     /// Keeps whichever has learned from more candles: the saved training, or

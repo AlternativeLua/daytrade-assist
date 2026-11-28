@@ -14,10 +14,10 @@ use crate::feed::{AssetId, Input, OrderResult, Registry, Tick, TradeMode};
 use crate::latency::{Histogram, Ns};
 use crate::paper::{ChainPair, Martingale, Outcome, Paper, Settlement, Trade};
 use crate::power::{Awake, KeepAwake};
-use crate::strategy::{EXPERTS, Engine, Frequency, Hold, Params, Pick, Side, Signal, expert_name};
+use crate::strategy::{EXPERTS, Engine, Frequency, Hold, Params, Pick, Side, Signal, Track, expert_name};
 use crate::feed::now_ms;
 use crate::training::{self, Learner, Store, TIMEFRAMES_MS};
-use crate::ui::{AssetInfo, Event, OrderSent, Phase, Status, TrainingRow, Ui};
+use crate::ui::{AssetInfo, Event, OrderSent, Phase, ScanRow, Status, TrainingRow, Ui};
 
 /// About a week of ticks at Pocket Option's ~1 tick per second.
 pub const MAX_TICKS: usize = 600_000;
@@ -57,14 +57,28 @@ const AUTO_PICK_GRACE_MS: u64 = 400;
 pub enum AutoPick {
     /// The highest-paying one, after a short wait for the other pairs' closes.
     Payout,
+    /// The one with the highest `scan_score`, after the same wait.
+    Best,
     /// The first whose candle closes.
     First,
+}
+
+/// What a pick is worth for ranking pairs against each other: the expected
+/// profit per 1 staked at the pair's payout, if the next candle is won as often
+/// as the weaker of two lower bounds says. Those are the rule voting on that
+/// candle and the engine's own picks on that pair and timeframe (left out
+/// while it has none). Lower bounds, so a short lucky record doesn't outrank
+/// a long steady one.
+pub fn scan_score(pick: &Pick, track: &Track, payout: f64) -> f64 {
+    let p = if track.total == 0 { pick.lower } else { pick.lower.min(track.lower) };
+    p * (1.0 + payout) - 1.0
 }
 
 impl AutoPick {
     pub fn name(self) -> &'static str {
         match self {
             AutoPick::Payout => "payout",
+            AutoPick::Best => "best",
             AutoPick::First => "first",
         }
     }
@@ -72,6 +86,7 @@ impl AutoPick {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim() {
             "payout" => Some(AutoPick::Payout),
+            "best" => Some(AutoPick::Best),
             "first" => Some(AutoPick::First),
             _ => None,
         }
@@ -112,6 +127,8 @@ struct Candidate {
     best: Option<Pick>,
     slot: i64,
     payout: f64,
+    /// What the pick is ranked on: the payout, or the scan score.
+    rank: f64,
     /// Its candle and decision, logged once the pick is made so the row says whether it traded.
     candle: Candle,
     sig: Signal,
@@ -224,6 +241,8 @@ struct Deferred {
     side: Side,
     best: Option<Pick>,
     slot: i64,
+    /// What it was ranked on against the other pairs of its candle.
+    rank: f64,
 }
 
 pub fn is_demo(name: &str) -> bool {
@@ -341,6 +360,12 @@ pub struct Session {
     run_on: Option<(AssetId, i64)>,
     /// Pairs auto mode may trade; empty means every pair.
     auto_list: Vec<String>,
+    /// Payout a pair must pay to be scanned.
+    scan_payout: f64,
+    /// Auto mode trades the scanned pairs (open and paying `scan_payout`) instead of the list.
+    auto_scan: bool,
+    /// The count of pairs auto mode could trade that the UI was last told.
+    shown_auto_pairs: usize,
     /// Starting balance for a fresh paper account.
     balance: f64,
     /// Follow the Pocket Option balance of the account trades go to.
@@ -510,6 +535,9 @@ impl Session {
             last_calibration_check: Instant::now() - Duration::from_secs(CALIBRATION_CHECK_SECS - CALIBRATION_FIRST_CHECK_SECS),
             tx: None,
             auto_pick: cfg.auto_pick,
+            scan_payout: cfg.scan_payout,
+            auto_scan: cfg.auto_scan,
+            shown_auto_pairs: 0,
             candidates: Vec::new(),
             candidates_until: None,
             bounce_wait_ms: cfg.bounce_wait_ms,
@@ -744,6 +772,12 @@ impl Session {
                     }
                     if let Some(list) = change.auto_list {
                         self.auto_list = list;
+                    }
+                    if let Some(p) = change.scan_payout {
+                        self.scan_payout = p;
+                    }
+                    if let Some(on) = change.auto_scan {
+                        self.auto_scan = on;
                     }
                     if change.reset_pnl {
                         self.reset_pnl();
@@ -984,6 +1018,11 @@ impl Session {
         self.follow_streaming()?;
         self.flush_logs()?;
         self.push_assets();
+        self.push_scan();
+        // Pairs start and stop streaming without anything else changing, and the status line counts them.
+        if self.auto && self.live && self.ui.is_some() && self.auto_pairs() != self.shown_auto_pairs {
+            self.push_status();
+        }
         if self.last_save.elapsed().as_secs() >= TRAINING_SAVE_SECS {
             self.save_training();
         } else if self.last_training_push.elapsed().as_secs() >= TRAINING_PUSH_SECS {
@@ -1018,18 +1057,18 @@ impl Session {
             }
             if let Some(side) = sig.side {
                 if self.auto_may_trade(id, period_ms) && !(self.live && late_entry(t.ts_ms, period_ms)) {
+                    let rank = self.pick_rank(id, sig);
                     if self.live && self.awaiting_result() {
-                        // The first pair to signal in a candle gets it, or the highest paying when picking by payout.
+                        // The first pair to signal in a candle gets it, or the better ranked when picking by payout or score.
                         let slot = t.ts_ms.div_euclid(period_ms);
-                        let payout = |id: AssetId| self.payout_of(id).map_or(0.0, |(p, _)| p);
-                        let better = self.auto_pick == AutoPick::Payout && self.deferred.is_some_and(|d| d.slot == slot && payout(id) > payout(d.id));
+                        let better = self.auto_pick != AutoPick::First && self.deferred.is_some_and(|d| d.slot == slot && rank > d.rank);
                         if self.deferred.is_none_or(|d| d.slot != slot) || better {
-                            self.deferred = Some(Deferred { id, period_ms, side, best: sig.best, slot });
+                            self.deferred = Some(Deferred { id, period_ms, side, best: sig.best, slot, rank });
                         }
                     } else if self.paper.open.is_none() && self.bounce.is_none() {
-                        if self.auto_pick == AutoPick::Payout && self.live {
+                        if self.auto_pick != AutoPick::First && self.live {
                             let payout = self.payout_of(id).map_or(0.0, |(p, _)| p);
-                            self.offer(Candidate { id, period_ms, side, best: sig.best, slot: t.ts_ms.div_euclid(period_ms), payout, candle: *closed, sig: *sig, log });
+                            self.offer(Candidate { id, period_ms, side, best: sig.best, slot: t.ts_ms.div_euclid(period_ms), payout, rank, candle: *closed, sig: *sig, log });
                             offered = true;
                         } else {
                             opened = self.enter(id, period_ms, side, sig.best, t);
@@ -1146,7 +1185,18 @@ impl Session {
         self.push_status();
     }
 
-    /// Keeps a signal for the grace period, so the highest-paying of the pairs closing
+    /// What a signal is ranked on against the others of its candle: the pair's
+    /// payout, or the scan score when picking the best chance.
+    fn pick_rank(&self, id: AssetId, sig: &Signal) -> f64 {
+        let payout = self.payout_of(id).map_or(0.0, |(p, _)| p);
+        match (self.auto_pick, sig.best) {
+            (AutoPick::Best, Some(b)) => scan_score(&b, &sig.track, payout),
+            (AutoPick::Best, None) => -1.0,
+            _ => payout,
+        }
+    }
+
+    /// Keeps a signal for the grace period, so the best ranked of the pairs closing
     /// in the same candle gets the trade.
     fn offer(&mut self, c: Candidate) {
         if self.candidates.first().is_some_and(|f| f.slot != c.slot || f.period_ms != c.period_ms) {
@@ -1170,7 +1220,7 @@ impl Session {
         }
         self.candidates_until = None;
         let candidates = std::mem::take(&mut self.candidates);
-        let Some(c) = candidates.iter().copied().max_by(|a, b| a.payout.total_cmp(&b.payout)) else { return };
+        let Some(c) = candidates.iter().copied().max_by(|a, b| a.rank.total_cmp(&b.rank).then(a.payout.total_cmp(&b.payout))) else { return };
         let mut entry = None;
         if let Some(t) = self.series.get(c.id as usize).and_then(|s| s.ticks.back().copied()) {
             let may = self.auto
@@ -1182,7 +1232,7 @@ impl Session {
                 && t.ts_ms.div_euclid(c.period_ms) == c.slot
                 && !late_entry(t.ts_ms, c.period_ms);
             if may && self.awaiting_result() {
-                self.deferred = Some(Deferred { id: c.id, period_ms: c.period_ms, side: c.side, best: c.best, slot: c.slot });
+                self.deferred = Some(Deferred { id: c.id, period_ms: c.period_ms, side: c.side, best: c.best, slot: c.slot, rank: c.rank });
             } else if may && self.enter(c.id, c.period_ms, c.side, c.best, t) {
                 entry = Some(t.price);
             }
@@ -1471,9 +1521,68 @@ impl Session {
         ok.then_some((id, period_ms))
     }
 
-    /// Whether the pair is on the list auto mode may trade (all pairs when the list is empty).
+    /// Whether auto mode may trade the pair at all: one the scanner covers when
+    /// it trades the scanned pairs, otherwise one on the list (all pairs when the list is empty).
     fn auto_allows(&self, id: AssetId) -> bool {
+        if self.auto_scan {
+            return self.scanned(id);
+        }
         self.auto_list.is_empty() || self.auto_list.contains(&self.series[id as usize].name)
+    }
+
+    /// Open and paying at least the scan payout.
+    fn scanned(&self, id: AssetId) -> bool {
+        self.payout_of(id).is_some_and(|(p, open)| open && p + 1e-9 >= self.scan_payout)
+    }
+
+    /// Ranks the streaming pairs that pay the scan payout by what the engine
+    /// says about their next candle on the selected timeframe, best first.
+    fn scan_rows(&self) -> Vec<ScanRow> {
+        let Some(active) = self.active else { return Vec::new() };
+        let period_ms = self.learner.agg.period_ms();
+        let demo = is_demo(&self.series[active as usize].name);
+        let now = now_ms();
+        let mut rows: Vec<ScanRow> = (0..self.series.len() as AssetId)
+            .filter_map(|id| {
+                let s = &self.series[id as usize];
+                if is_demo(&s.name) != demo || now - s.seen_ms >= STREAMING_MS || !self.scanned(id) {
+                    return None;
+                }
+                let l = s.learners.iter().find(|l| l.agg.period_ms() == period_ms)?;
+                let payout = self.payout_of(id)?.0;
+                let (_, track, proven) = l.standing();
+                // Only a signal for the candle now forming counts: after a gap the last one is for a candle long gone.
+                let forming = s.ticks.back()?.ts_ms.div_euclid(period_ms);
+                let sig = l.last().filter(|(slot, _)| slot + 1 == forming).map(|(_, sig)| sig);
+                let pick = sig.and_then(|g| g.best);
+                Some(ScanRow {
+                    asset: s.name.clone(),
+                    payout,
+                    side: sig.and_then(|g| g.side),
+                    pick,
+                    hold: sig.and_then(|g| g.hold),
+                    track,
+                    proven,
+                    score: pick.map(|b| scan_score(&b, &track, payout)),
+                    for_ms: sig.map(|_| forming * period_ms),
+                    candles: l.candles(),
+                })
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            let key = |r: &ScanRow| (r.side.is_some(), r.score.unwrap_or(f64::NEG_INFINITY), r.payout);
+            let (a, b) = (key(a), key(b));
+            b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)).then(b.2.total_cmp(&a.2))
+        });
+        rows
+    }
+
+    fn push_scan(&self) {
+        let Some(ui) = &self.ui else { return };
+        if !self.live {
+            return;
+        }
+        ui.send(Event::Scan { period_ms: self.learner.agg.period_ms(), min_payout: self.scan_payout, rows: self.scan_rows() });
     }
 
     /// Drops the open trade once its pair has sent no prices for two candles,
@@ -1816,6 +1925,7 @@ impl Session {
 
     fn push_status(&mut self) {
         self.save_run();
+        self.shown_auto_pairs = self.auto_pairs();
         if let Some(ui) = &self.ui {
             let known = self.active_payout();
             ui.send(Event::Status(Status {
@@ -1838,6 +1948,8 @@ impl Session {
                 day_chains_lost: self.day_chains_lost,
                 daily_stop: self.daily_stop,
                 auto_pick: self.auto_pick,
+                scan_payout: self.scan_payout,
+                auto_scan: self.auto_scan,
                 bounce_wait_ms: self.bounce_wait_ms,
                 bounce_miss: self.bounce_miss,
                 payout: known.map(|(p, _)| p),
@@ -2003,7 +2115,7 @@ impl Session {
             }
             let opened = !bouncing && !auto && allowed && !late && !waiting && sig.side.is_some_and(|side| self.paper.open(side, tick.price, new_slot));
             if let (true, true, false, Some(side), Some(id)) = (waiting, allowed, late, sig.side, self.active) {
-                self.deferred = Some(Deferred { id, period_ms, side, best: sig.best, slot: new_slot });
+                self.deferred = Some(Deferred { id, period_ms, side, best: sig.best, slot: new_slot, rank: 0.0 });
             }
             if opened {
                 self.trade_on = self.active.map(|id| (id, period_ms));
@@ -2387,6 +2499,19 @@ mod tests {
         fs::write(&path, "x\ty\n").unwrap();
         assert_eq!(RunState::load(&path), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_scan_score_prices_the_weaker_win_rate_at_the_payout() {
+        let pick = |lower: f64| Pick { expert: 0, side: Side::Call, rate: lower + 0.05, lower, n: 100.0 };
+        let track = |lower: f64, total: u32| Track { rate: lower + 0.05, lower, n: total as f64, wins: 0, total };
+        // 60% at 92%: 0.6 × 1.92 − 1.
+        assert!((scan_score(&pick(0.60), &track(0.70, 80), 0.92) - 0.152).abs() < 1e-9);
+        // The track record counts when it is the weaker of the two, and not before it has picks.
+        assert!((scan_score(&pick(0.70), &track(0.60, 80), 0.92) - 0.152).abs() < 1e-9);
+        assert!((scan_score(&pick(0.60), &track(0.0, 0), 0.92) - 0.152).abs() < 1e-9);
+        // A steadier pair at a lower payout outranks a shakier one at a higher payout.
+        assert!(scan_score(&pick(0.62), &track(0.62, 80), 0.90) > scan_score(&pick(0.58), &track(0.58, 80), 0.95));
     }
 
     #[test]

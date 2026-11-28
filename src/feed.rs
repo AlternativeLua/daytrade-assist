@@ -93,6 +93,10 @@ pub struct SettingsChange {
     pub reset_pnl: bool,
     /// Pairs auto mode may trade; empty means every pair.
     pub auto_list: Option<Vec<String>>,
+    /// Payout a pair must pay to be scanned.
+    pub scan_payout: Option<f64>,
+    /// Auto mode trades the scanned pairs instead of the list.
+    pub auto_scan: Option<bool>,
 }
 
 /// Where signals go besides the paper account.
